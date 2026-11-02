@@ -10,6 +10,7 @@ import computer.iroh.EndpointTicket
 import computer.iroh.presetN0
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
@@ -58,8 +59,54 @@ object IrohClient {
 
     private var activeEndpoint: Endpoint? = null
     private var activeConnection: computer.iroh.Connection? = null
+    private var activeInputChannel: kotlinx.coroutines.channels.Channel<ByteArray>? = null
+    private val clientScope = kotlinx.coroutines.CoroutineScope(Dispatchers.IO + kotlinx.coroutines.SupervisorJob())
+
+    var isInputReady: Boolean = false
+        private set
+
+    var isLeftButtonHeld: Boolean = false
+        private set
+
+    fun setLeftButtonHeld(held: Boolean) {
+        isLeftButtonHeld = held
+    }
+
+    fun sendInput(packet: ByteArray): Boolean {
+        val channel = activeInputChannel ?: return false
+        if (!isInputReady) return false
+
+        val res = channel.trySend(packet)
+        if (!res.isSuccess && packet.size >= 21) {
+            val eventType = packet[20]
+            // Mouse buttons (3) and keys (4, 5) must not be dropped due to backpressure
+            if (eventType in 3..5) {
+                clientScope.launch {
+                    try {
+                        channel.send(packet)
+                    } catch (_: Exception) {}
+                }
+                return true
+            }
+        }
+        return res.isSuccess
+    }
 
     fun disconnect() {
+        if (isLeftButtonHeld) {
+            try {
+                // Attempt to send mouse button release before closing
+                sendInput(InputProtocol.createMouseButton(InputProtocol.MouseButton.LEFT, InputProtocol.ButtonState.UP))
+            } catch (_: Exception) {}
+            isLeftButtonHeld = false
+        }
+
+        isInputReady = false
+        try {
+            activeInputChannel?.close()
+        } catch (_: Exception) {}
+        activeInputChannel = null
+
         try {
             activeConnection?.close(0L, "Client user disconnected".toByteArray(Charsets.UTF_8))
         } catch (_: Exception) {}
@@ -135,7 +182,8 @@ object IrohClient {
         connectionInput: String,
         onStatusUpdate: (String) -> Unit,
         onHandshakeComplete: ((HandshakeInfo) -> Unit)? = null,
-        onFrameReceived: ((Bitmap, FrameMetrics) -> Unit)? = null
+        onFrameReceived: ((Bitmap, FrameMetrics) -> Unit)? = null,
+        onInputReady: ((Boolean) -> Unit)? = null
     ): ConnectionResult = withContext(Dispatchers.IO) {
         var endpoint: Endpoint? = null
         var totalFrames = 0L
@@ -254,6 +302,57 @@ object IrohClient {
                 }
                 onStatusUpdate("Stream 3 ready beacon verified! Persistent session active, awaiting desktop frames...")
 
+                // Stream 4: Dedicated Remote Input Control Stream
+                onStatusUpdate("Awaiting dedicated input stream (Stream 4)...")
+                val bi4 = try {
+                    withTimeout(STREAM_TIMEOUT_MS) {
+                        conn.acceptBi()
+                    }
+                } catch (e: Exception) {
+                    if (coroutineContext.isActive) {
+                        onStatusUpdate("Stream 4 accept error: ${e.message}")
+                    }
+                    null
+                }
+
+                var inputJob: kotlinx.coroutines.Job? = null
+                val inputChannel = kotlinx.coroutines.channels.Channel<ByteArray>(128)
+
+                if (bi4 != null) {
+                    val s4Recv = bi4.recv()
+                    onStatusUpdate("Stream 4 accepted! Reading 16-byte ready beacon...")
+                    val s4BeaconBytes = s4Recv.readExact(16u)
+                    if (s4BeaconBytes.size != 16) {
+                        throw java.net.ProtocolException("Incomplete Stream 4 beacon received (${s4BeaconBytes.size}/16 bytes)")
+                    }
+                    val s4BeaconStr = String(s4BeaconBytes, Charsets.US_ASCII)
+                    if (s4BeaconStr != "FR_STREAM4_READY") {
+                        throw java.net.ProtocolException("Invalid Stream 4 ready beacon: '$s4BeaconStr' (expected 'FR_STREAM4_READY')")
+                    }
+                    onStatusUpdate("Stream 4 ready beacon verified! Remote input control active.")
+
+                    activeInputChannel = inputChannel
+                    isInputReady = true
+                    onInputReady?.invoke(true)
+
+                    val s4Send = bi4.send()
+                    inputJob = kotlinx.coroutines.CoroutineScope(coroutineContext).launch(Dispatchers.IO) {
+                        try {
+                            for (packet in inputChannel) {
+                                s4Send.writeAll(packet)
+                            }
+                        } catch (e: Exception) {
+                            if (isActive) {
+                                onStatusUpdate("Input transmission stream error: ${e.message}")
+                            }
+                        } finally {
+                            try {
+                                s4Send.finish()
+                            } catch (_: Exception) {}
+                        }
+                    }
+                }
+
                 var framesThisSec = 0
                 var bytesThisSec = 0L
                 var lastMetricTime = System.currentTimeMillis()
@@ -358,6 +457,12 @@ object IrohClient {
                     if (coroutineContext.isActive) {
                         onStatusUpdate("Screen stream loop exception: ${e.message}")
                     }
+                } finally {
+                    inputChannel.close()
+                    inputJob?.cancel()
+                    isInputReady = false
+                    activeInputChannel = null
+                    onInputReady?.invoke(false)
                 }
             }
 
@@ -390,6 +495,15 @@ object IrohClient {
                 errorMessage = msg
             )
         } finally {
+            if (isLeftButtonHeld) {
+                isLeftButtonHeld = false
+            }
+            isInputReady = false
+            try {
+                activeInputChannel?.close()
+            } catch (_: Exception) {}
+            activeInputChannel = null
+
             try {
                 activeConnection?.close(0L, "Android session cleanup".toByteArray(Charsets.UTF_8))
             } catch (_: Exception) {}

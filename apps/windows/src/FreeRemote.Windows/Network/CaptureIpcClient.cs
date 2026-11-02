@@ -1,8 +1,10 @@
 using System;
+using System.Buffers.Binary;
 using System.IO;
 using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
+using FreeRemote.Windows.Input;
 
 namespace FreeRemote.Windows.Network;
 
@@ -28,6 +30,7 @@ public class CaptureIpcClient : IDisposable
     public event Action<string>? OnLog;
     public event Action? OnConnected;
     public event Action? OnDisconnected;
+    public event Action<byte[]>? OnInputPacketReceived;
 
     /// <summary>
     /// Starts the continuous background auto-reconnect loop on app startup.
@@ -63,16 +66,20 @@ public class CaptureIpcClient : IDisposable
 
                     await client.ConnectAsync(Host, Port, connectCts.Token);
 
+                    NetworkStream stream = client.GetStream();
                     lock (_lock)
                     {
                         _tcpClient = client;
-                        _networkStream = client.GetStream();
+                        _networkStream = stream;
                         _isConnected = true;
                         _consecutiveFailures = 0;
                     }
 
                     OnLog?.Invoke($"[IPC:CONNECTED] Successfully linked to local FreeRemote Rust Host on port {Port}.");
                     OnConnected?.Invoke();
+
+                    // Start background input packet receiver loop
+                    _ = Task.Run(() => ReadLoopAsync(stream, token));
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested)
                 {
@@ -169,6 +176,78 @@ public class CaptureIpcClient : IDisposable
 
         OnLog?.Invoke("[IPC:DISCONNECTED] Disconnected from FreeRemote Rust Host.");
         OnDisconnected?.Invoke();
+    }
+
+    /// <summary>
+    /// Background loop reading 25-byte FRIN input packets from the Rust host.
+    /// </summary>
+    private async Task ReadLoopAsync(NetworkStream stream, CancellationToken token)
+    {
+        byte[] headerBuffer = new byte[InputProtocol.HeaderSize];
+
+        try
+        {
+            while (!token.IsCancellationRequested)
+            {
+                // 1. Read exactly 25-byte FRIN header
+                int headerRead = 0;
+                while (headerRead < InputProtocol.HeaderSize)
+                {
+                    int read = await stream.ReadAsync(headerBuffer.AsMemory(headerRead, InputProtocol.HeaderSize - headerRead), token);
+                    if (read == 0)
+                    {
+                        // Socket closed by host
+                        DisconnectInternal();
+                        return;
+                    }
+                    headerRead += read;
+                }
+
+                // 2. Validate Magic "FRIN"
+                if (headerBuffer[0] != 'F' || headerBuffer[1] != 'R' ||
+                    headerBuffer[2] != 'I' || headerBuffer[3] != 'N')
+                {
+                    OnLog?.Invoke("[IPC:WARN] Discarding invalid packet magic on input stream.");
+                    continue;
+                }
+
+                // 3. Read Little-Endian Payload Length
+                uint payloadLen = BinaryPrimitives.ReadUInt32LittleEndian(headerBuffer.AsSpan(21..25));
+                if (payloadLen > 64)
+                {
+                    OnLog?.Invoke($"[IPC:WARN] Excessive input payload length: {payloadLen} bytes. Dropping.");
+                    continue;
+                }
+
+                // 4. Read Payload
+                byte[] fullPacket = new byte[InputProtocol.HeaderSize + payloadLen];
+                Buffer.BlockCopy(headerBuffer, 0, fullPacket, 0, InputProtocol.HeaderSize);
+
+                int payloadRead = 0;
+                while (payloadRead < payloadLen)
+                {
+                    int read = await stream.ReadAsync(fullPacket.AsMemory(InputProtocol.HeaderSize + payloadRead, (int)payloadLen - payloadRead), token);
+                    if (read == 0)
+                    {
+                        DisconnectInternal();
+                        return;
+                    }
+                    payloadRead += read;
+                }
+
+                // 5. Dispatch input packet for validation and injection
+                OnInputPacketReceived?.Invoke(fullPacket);
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            if (IsConnected)
+            {
+                OnLog?.Invoke($"[IPC:READ_ERROR] Input read stream error: {ex.Message}");
+                DisconnectInternal();
+            }
+        }
     }
 
     public void Stop()
