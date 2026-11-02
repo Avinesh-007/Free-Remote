@@ -1,0 +1,62 @@
+# ==========================================
+# FreeRemote Monorepo Git Ignore
+# ==========================================
+
+# OS Files
+.DS_Store
+Thumbs.db
+ehthumbs.db
+desktop.ini
+
+# Environment and Secrets
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+*.pfx
+
+# Rust
+target/
+**/*.rs.bk
+Cargo.lock
+
+# .NET / C# / Visual Studio
+bin/
+obj/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+.vs/
+.vscode/
+
+# Android / Gradle / Java
+.gradle/
+build/
+app/build/
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+local.properties
+.idea/
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Node.js / TypeScript
+node_modules/
+dist/
+coverage/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Logs and Temp
+*.log
+tmp/
+temp/

@@ -1,0 +1,74 @@
+<Window x:Class="FreeRemote.Windows.Views.SharingIndicatorWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="FreeRemote Sharing Indicator"
+        Height="48" Width="520"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Topmost="True"
+        ShowInTaskbar="False"
+        WindowStartupLocation="Manual">
+    <Border Background="#EE1E1E1E"
+            BorderBrush="#FFD32F2F"
+            BorderThickness="2"
+            CornerRadius="8"
+            Padding="12,4"
+            Margin="4">
+        <Border.Effect>
+            <DropShadowEffect BlurRadius="12" ShadowDepth="2" Opacity="0.6" Color="#FFD32F2F"/>
+        </Border.Effect>
+        <Grid VerticalAlignment="Center">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+
+            <!-- Pulsing red indicator -->
+            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,10,0">
+                <Ellipse Width="12" Height="12" Fill="#FFFF1744">
+                    <Ellipse.Triggers>
+                        <EventTrigger RoutedEvent="Loaded">
+                            <BeginStoryboard>
+                                <Storyboard RepeatBehavior="Forever" AutoReverse="True">
+                                    <DoubleAnimation Storyboard.TargetProperty="Opacity"
+                                                     From="1.0" To="0.3" Duration="0:0:0.8"/>
+                                </Storyboard>
+                            </BeginStoryboard>
+                        </EventTrigger>
+                    </Ellipse.Triggers>
+                </Ellipse>
+                <TextBlock Text=" LIVE SHARING" FontWeight="Bold" Foreground="#FFFF1744" FontSize="12" VerticalAlignment="Center" Margin="6,0,0,0"/>
+            </StackPanel>
+
+            <!-- Screen text -->
+            <TextBlock Grid.Column="1"
+                       x:Name="StatusText"
+                       Text="Sharing screen with Android Client"
+                       Foreground="#FFFFFFFF"
+                       FontSize="12"
+                       VerticalAlignment="Center"
+                       TextTrimming="CharacterEllipsis"/>
+
+            <!-- Immediate Stop Sharing Button -->
+            <Button Grid.Column="2"
+                    x:Name="StopButton"
+                    Content="⏹ Stop Sharing"
+                    Background="#FFD32F2F"
+                    Foreground="White"
+                    FontWeight="Bold"
+                    FontSize="12"
+                    Padding="12,4"
+                    BorderThickness="0"
+                    Cursor="Hand"
+                    Click="StopButton_Click">
+                <Button.Resources>
+                    <Style TargetType="Border">
+                        <Setter Property="CornerRadius" Value="4"/>
+                    </Style>
+                </Button.Resources>
+            </Button>
+        </Grid>
+    </Border>
+</Window>
