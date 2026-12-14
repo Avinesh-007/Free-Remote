@@ -120,7 +120,9 @@ jobs:
             -BundleDir $testOut.Path `
             -Mode EphemeralCiTestOnly `
             -SkipTimestampInTest
-          dotnet test apps/windows/tests/FreeRemote.Windows.Tests/FreeRemote.Windows.Tests.csproj -c Release --no-build --logger "console;verbosity=detailed"
+          $signedTestExe = Join-Path $testOut.Path "FreeRemote.Windows.Tests.exe"
+          & $signedTestExe
+          if ($LASTEXITCODE -ne 0) { throw "Signed FreeRemote.Windows.Tests.exe exited with code $LASTEXITCODE" }
 
       - name: Smoke-test signed WPF FreeRemote.Windows.exe startup & assembly loading
         shell: powershell
