@@ -9,8 +9,6 @@ on:
       - "scripts/release/**"
       - "apps/windows/**"
       - "core/experiments/iroh-poc/**"
-  tags:
-    - "v*"
   workflow_dispatch:
     inputs:
       signing_mode:
@@ -104,12 +102,16 @@ jobs:
 
           # Smoke-test Rust host startup (DPAPI identity + 3 authenticated loopback IPC servers) post-signing
           $hostProc = Start-Process -FilePath $rustExe -ArgumentList @("host", "--strict-pairing") -PassThru -NoNewWindow
-          Start-Sleep -Seconds 4
-          if ($hostProc.HasExited) {
-            throw "Signed iroh-poc.exe host exited unexpectedly with code $($hostProc.ExitCode)"
+          try {
+            Start-Sleep -Seconds 4
+            if ($hostProc.HasExited) {
+              throw "Signed iroh-poc.exe host exited unexpectedly with code $($hostProc.ExitCode)"
+            }
+            Write-Host "[OK] Signed iroh-poc.exe started host mode, bound loopback IPC, and stayed alive post-signing."
           }
-          Stop-Process -Id $hostProc.Id -Force
-          Write-Host "[OK] Signed iroh-poc.exe started host mode, bound loopback IPC, and stayed alive post-signing."
+          finally {
+            if ($hostProc -and -not $hostProc.HasExited) { Stop-Process -Id $hostProc.Id -Force }
+          }
 
       - name: Sign Release test output and run all Windows C# tests against signed binaries & e_sqlite3.dll
         shell: powershell
@@ -128,12 +130,16 @@ jobs:
           $ErrorActionPreference = "Stop"
           $wpfExe = Resolve-Path "dist\deskpilot-release\windows\FreeRemote.Windows\FreeRemote.Windows.exe"
           $wpfProc = Start-Process -FilePath $wpfExe -PassThru
-          Start-Sleep -Seconds 5
-          if ($wpfProc.HasExited) {
-            throw "Signed FreeRemote.Windows.exe exited unexpectedly with code $($wpfProc.ExitCode)"
+          try {
+            Start-Sleep -Seconds 5
+            if ($wpfProc.HasExited) {
+              throw "Signed FreeRemote.Windows.exe exited unexpectedly with code $($wpfProc.ExitCode)"
+            }
+            Write-Host "[OK] Signed FreeRemote.Windows.exe launched WPF & native SQLite dependencies without PE/apphost failure."
           }
-          Stop-Process -Id $wpfProc.Id -Force
-          Write-Host "[OK] Signed FreeRemote.Windows.exe launched WPF & native SQLite dependencies without PE/apphost failure."
+          finally {
+            if ($wpfProc -and -not $wpfProc.HasExited) { Stop-Process -Id $wpfProc.Id -Force }
+          }
 
       - name: Run Rust test suite
         run: cargo test --manifest-path core/experiments/iroh-poc/Cargo.toml
@@ -218,12 +224,6 @@ jobs:
             Write-Error $msg
           }
 
-      - name: Azure Login (OIDC or Service Principal)
-        if: steps.creds.outputs.provider == 'azure'
-        uses: azure/login@v2
-        with:
-          creds: ${{ format('{{"clientId":"{0}","clientSecret":"{1}","tenantId":"{2}"}}', secrets.AZURE_CLIENT_ID, secrets.AZURE_CLIENT_SECRET, secrets.AZURE_TENANT_ID) }}
-
       - name: Collect unsigned binaries for Azure Trusted Signing (preserve Microsoft signatures)
         if: steps.creds.outputs.provider == 'azure'
         id: unsigned_list
@@ -242,6 +242,8 @@ jobs:
         uses: azure/trusted-signing-action@v0
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
           endpoint: ${{ secrets.TRUSTED_SIGNING_ENDPOINT }}
           trusted-signing-account-name: ${{ secrets.TRUSTED_SIGNING_ACCOUNT }}
           certificate-profile-name: ${{ secrets.TRUSTED_SIGNING_PROFILE }}
