@@ -2,12 +2,14 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 using FreeRemote.Windows.Capture;
+using FreeRemote.Windows.FileTransfer;
 using FreeRemote.Windows.Input;
 using FreeRemote.Windows.Network;
 using FreeRemote.Windows.Views;
@@ -37,8 +39,14 @@ public partial class MainWindow : Window
     private readonly ScreenCaptureService _captureService;
     private readonly CaptureIpcClient _ipcClient;
     private readonly InputInjectionService _inputService;
+    private readonly FileTransferIpcClient _fileIpcClient;
+    private readonly FileReceiverService _fileReceiverService;
+
     private SharingIndicatorWindow? _indicatorWindow;
     private readonly DispatcherTimer _telemetryTimer;
+
+    private ulong? _pendingOfferTransferId;
+    private ulong? _activeTransferId;
 
     public MainWindow()
     {
@@ -47,7 +55,10 @@ public partial class MainWindow : Window
         _captureService = new ScreenCaptureService();
         _ipcClient = new CaptureIpcClient();
         _inputService = new InputInjectionService();
+        _fileIpcClient = new FileTransferIpcClient();
+        _fileReceiverService = new FileReceiverService(_fileIpcClient);
 
+        // Screen Capture & Input Wiring
         _captureService.OnLog += Log;
         _captureService.OnFrameReady += OnFrameReady;
         _captureService.OnCaptureStopped += OnCaptureStopped;
@@ -58,20 +69,42 @@ public partial class MainWindow : Window
         _ipcClient.OnLog += Log;
         _ipcClient.OnConnected += () => Dispatcher.Invoke(() =>
         {
-            IpcStatusBadge.Text = "Rust Host IPC: Connected";
+            IpcStatusBadge.Text = "Capture IPC: Connected";
             IpcStatusBadge.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x81, 0xC7, 0x84)); // Green
             IpcStatusBorder.Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x1B, 0x38, 0x20));
         });
 
         _ipcClient.OnDisconnected += () => Dispatcher.Invoke(() =>
         {
-            IpcStatusBadge.Text = "Rust Host IPC: Disconnected";
+            IpcStatusBadge.Text = "Capture IPC: Disconnected";
             IpcStatusBadge.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0xFF, 0xA7, 0x26)); // Orange
             IpcStatusBorder.Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x2A, 0x2A, 0x2A));
         });
 
-        // Pipe received input packets from full-duplex IPC stream to injection service
         _ipcClient.OnInputPacketReceived += (packet) => _inputService.ProcessAndInject(packet);
+
+        // File Transfer IPC & Service Wiring
+        _fileIpcClient.OnLog += Log;
+        _fileReceiverService.OnLog += Log;
+
+        _fileIpcClient.OnConnected += () => Dispatcher.Invoke(() =>
+        {
+            FileIpcStatusBadge.Text = "File Bridge: Connected";
+            FileIpcStatusBadge.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x81, 0xC7, 0x84)); // Green
+            FileIpcStatusBorder.Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x1B, 0x38, 0x20));
+        });
+
+        _fileIpcClient.OnDisconnected += () => Dispatcher.Invoke(() =>
+        {
+            FileIpcStatusBadge.Text = "File Bridge: Disconnected";
+            FileIpcStatusBadge.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0xFF, 0xA7, 0x26)); // Orange
+            FileIpcStatusBorder.Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x2A, 0x2A, 0x2A));
+        });
+
+        _fileReceiverService.OnTransferOffered += OnTransferOffered;
+        _fileReceiverService.OnTransferProgress += OnTransferProgress;
+        _fileReceiverService.OnTransferCompleted += OnTransferCompleted;
+        _fileReceiverService.OnTransferFailed += OnTransferFailed;
 
         _telemetryTimer = new DispatcherTimer
         {
@@ -88,10 +121,13 @@ public partial class MainWindow : Window
     {
         EnumerateMonitors();
         EnumerateFpsOptions();
-        Log("[INIT] FreeRemote Windows Screen Capture & Remote Input Module Initialized.");
+        DestinationPathTextBox.Text = _fileReceiverService.DestinationDirectory;
 
-        // Start continuous background auto-reconnect loop immediately on startup (1.5s interval)
+        Log("[INIT] FreeRemote Windows Screen Capture, Remote Input & File Transfer Initialized.");
+
+        // Start continuous background auto-reconnect loops
         _ipcClient.StartAutoConnect();
+        _fileIpcClient.StartAutoConnect();
     }
 
     private void EnumerateMonitors()
@@ -193,7 +229,7 @@ public partial class MainWindow : Window
 
         if (!_ipcClient.IsConnected)
         {
-            Log("[WARN] Local Rust Host IPC is currently disconnected. Frames will forward automatically as soon as host is connected.");
+            Log("[WARN] Local Rust Host capture IPC is currently disconnected. Frames will forward automatically when connected.");
         }
 
         // 1. Show Persistent Topmost Sharing Indicator
@@ -230,7 +266,6 @@ public partial class MainWindow : Window
         _telemetryTimer.Stop();
 
         _captureService.StopCapture();
-        // Keep the IPC connection alive to avoid unnecessary reconnect cycles
 
         if (_indicatorWindow != null)
         {
@@ -249,7 +284,6 @@ public partial class MainWindow : Window
 
     private void OnFrameReady(byte[] packet)
     {
-        // Pipe packet over IPC to local Rust host
         _ipcClient.SendFrame(packet);
     }
 
@@ -272,6 +306,130 @@ public partial class MainWindow : Window
         FramesSentText.Text = _captureService.TotalFramesSent.ToString();
     }
 
+    #region File Transfer Event Handlers & Actions
+
+    private void ChangeFolderButton_Click(object sender, RoutedEventArgs e)
+    {
+        using var dialog = new System.Windows.Forms.FolderBrowserDialog
+        {
+            Description = "Select destination directory for incoming files",
+            UseDescriptionForTitle = true,
+            SelectedPath = _fileReceiverService.DestinationDirectory
+        };
+
+        if (dialog.ShowDialog() == System.Windows.Forms.DialogResult.OK && !string.IsNullOrWhiteSpace(dialog.SelectedPath))
+        {
+            string chosenPath = dialog.SelectedPath;
+            if (FileTransferProtocol.IsReparsePointOrHasReparseAncestor(chosenPath))
+            {
+                System.Windows.MessageBox.Show(
+                    "The selected folder contains a symlink or junction reparse point. Please select a standard directory.",
+                    "Security Warning",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning
+                );
+                return;
+            }
+
+            _fileReceiverService.DestinationDirectory = chosenPath;
+            DestinationPathTextBox.Text = chosenPath;
+            Log($"[CONFIG] File download destination set to: {chosenPath}");
+        }
+    }
+
+    private void AcceptOfferButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_pendingOfferTransferId.HasValue)
+        {
+            ulong transferId = _pendingOfferTransferId.Value;
+            _pendingOfferTransferId = null;
+            IncomingOfferPanel.Visibility = Visibility.Collapsed;
+
+            _activeTransferId = transferId;
+            TransferProgressPanel.Visibility = Visibility.Visible;
+            TransferProgressBar.Value = 0;
+            TransferProgressStatsText.Text = "Starting transfer...";
+
+            _ = _fileReceiverService.AcceptOfferAsync(transferId);
+        }
+    }
+
+    private void RejectOfferButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_pendingOfferTransferId.HasValue)
+        {
+            ulong transferId = _pendingOfferTransferId.Value;
+            _pendingOfferTransferId = null;
+            IncomingOfferPanel.Visibility = Visibility.Collapsed;
+            _ = _fileReceiverService.RejectOfferAsync(transferId);
+        }
+    }
+
+    private void CancelTransferButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_activeTransferId.HasValue)
+        {
+            ulong transferId = _activeTransferId.Value;
+            _ = _fileReceiverService.CancelTransferAsync(transferId, FileTransferProtocol.CancelReason.UserCancelled);
+        }
+    }
+
+    private void OnTransferOffered(FileTransferOfferEventArgs e)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            _pendingOfferTransferId = e.TransferId;
+            OfferDetailsTextBlock.Text = $"Filename: {e.SanitizedFileName} ({e.FormattedSize})";
+            IncomingOfferPanel.Visibility = Visibility.Visible;
+        });
+    }
+
+    private void OnTransferProgress(FileTransferProgressEventArgs e)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            if (_activeTransferId == e.TransferId)
+            {
+                TransferProgressFileNameText.Text = $"Receiving: {e.FileName}";
+                TransferProgressStatsText.Text = $"{FileReceiverService.FormatBytes(e.BytesReceived)} / {FileReceiverService.FormatBytes(e.TotalBytes)} ({e.ProgressPercentage:F1}%)";
+                TransferProgressBar.Value = e.ProgressPercentage;
+            }
+        });
+    }
+
+    private void OnTransferCompleted(FileTransferCompletedEventArgs e)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            if (_activeTransferId == e.TransferId)
+            {
+                _activeTransferId = null;
+                TransferProgressPanel.Visibility = Visibility.Collapsed;
+            }
+            Log($"[TRANSFER:COMPLETE] File received successfully: {e.SavedFullPath} ({FileReceiverService.FormatBytes(e.FileSize)})");
+        });
+    }
+
+    private void OnTransferFailed(FileTransferFailedEventArgs e)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            if (_pendingOfferTransferId == e.TransferId)
+            {
+                _pendingOfferTransferId = null;
+                IncomingOfferPanel.Visibility = Visibility.Collapsed;
+            }
+            if (_activeTransferId == e.TransferId)
+            {
+                _activeTransferId = null;
+                TransferProgressPanel.Visibility = Visibility.Collapsed;
+            }
+            Log($"[TRANSFER:FAILED] Transfer failed for '{e.FileName}': {e.Reason}");
+        });
+    }
+
+    #endregion
+
     private void Log(string message)
     {
         Dispatcher.InvokeAsync(() =>
@@ -286,6 +444,8 @@ public partial class MainWindow : Window
     {
         _inputService.EmergencyStop();
         StopSharing();
+        _fileReceiverService.Dispose();
+        _fileIpcClient.Dispose();
         _captureService.Dispose();
         _ipcClient.Dispose();
     }

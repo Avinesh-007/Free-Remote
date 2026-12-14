@@ -1,10 +1,12 @@
 use anyhow::{anyhow, Context, Result};
 use iroh::{endpoint::presets, Endpoint, EndpointAddr, EndpointId};
+use std::collections::VecDeque;
 use std::env;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 use tokio::time::timeout;
 
 const ALPN: &[u8] = b"freeremote/poc/1";
@@ -53,7 +55,10 @@ pub const VK_RIGHT: u8 = 0x27;
 pub const VK_DOWN: u8 = 0x28;
 
 pub fn is_allowed_virtual_key(vk: u8) -> bool {
-    matches!(vk, VK_BACK | VK_TAB | VK_RETURN | VK_ESCAPE | VK_SPACE | 0x25..=0x28)
+    matches!(
+        vk,
+        VK_BACK | VK_TAB | VK_RETURN | VK_ESCAPE | VK_SPACE | 0x25..=0x28
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,6 +191,1065 @@ pub fn parse_and_validate_frin(
     })
 }
 
+// Milestone 5: File Transfer Protocol (FRFT) & IPC Definitions & Constants
+pub const STREAM5_BEACON: &[u8; 16] = b"FR_STREAM5_READY";
+pub const FRFT_MAGIC: &[u8; 4] = b"FRFT";
+pub const FRFT_HEADER_SIZE: usize = 27;
+pub const FRFT_CHUNK_METADATA_SIZE: usize = 16;
+pub const MAX_FRFT_CHUNK_DATA: usize = 65_536;
+pub const MAX_FRFT_DATA_PAYLOAD: usize = 65_552;
+pub const MAX_FRFT_PACKET_SIZE: usize = 65_579;
+pub const MAX_FILE_SIZE: u64 = 2_147_483_648; // 2 GB
+pub const MAX_FILE_NAME_BYTES: usize = 255;
+
+pub const IPC_FILE_TRANSFER_PORT: u16 = 49154;
+pub const IPC_AUTH_MAGIC: &[u8; 4] = b"FRAU";
+pub const IPC_AUTH_ACK: &[u8; 4] = b"FRAK";
+pub const IPC_AUTH_TIMEOUT: Duration = Duration::from_secs(2);
+pub const IPC_TOKEN_LEN: usize = 32;
+pub const IPC_AUTH_PACKET_LEN: usize = 36; // 4-byte magic + 32-byte token
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrftPacketType {
+    Offer = 1,
+    Response = 2,
+    Data = 3,
+    Eof = 4,
+    Ack = 5,
+    Cancel = 6,
+}
+
+impl TryFrom<u8> for FrftPacketType {
+    type Error = &'static str;
+    fn try_from(val: u8) -> Result<Self, Self::Error> {
+        match val {
+            1 => Ok(FrftPacketType::Offer),
+            2 => Ok(FrftPacketType::Response),
+            3 => Ok(FrftPacketType::Data),
+            4 => Ok(FrftPacketType::Eof),
+            5 => Ok(FrftPacketType::Ack),
+            6 => Ok(FrftPacketType::Cancel),
+            _ => Err("Invalid FrftPacketType"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrftHeader {
+    pub transfer_id: u64,
+    pub packet_type: FrftPacketType,
+    pub payload_length: u32,
+    pub reserved: u16,
+    pub timestamp_ms: u64,
+}
+
+/// Constant-time 32-byte equality comparison to prevent timing attacks.
+pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+#[cfg(windows)]
+#[link(name = "bcrypt")]
+#[link(name = "advapi32")]
+#[link(name = "kernel32")]
+extern "system" {
+    fn BCryptGenRandom(
+        h_algorithm: *mut std::ffi::c_void,
+        pb_buffer: *mut u8,
+        cb_buffer: u32,
+        dw_flags: u32,
+    ) -> i32;
+    fn GetCurrentProcess() -> *mut std::ffi::c_void;
+    fn OpenProcessToken(
+        process_handle: *mut std::ffi::c_void,
+        desired_access: u32,
+        token_handle: *mut *mut std::ffi::c_void,
+    ) -> i32;
+    fn GetTokenInformation(
+        token_handle: *mut std::ffi::c_void,
+        token_information_class: u32,
+        token_information: *mut std::ffi::c_void,
+        token_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+    fn ConvertSidToStringSidW(sid: *mut std::ffi::c_void, string_sid: *mut *mut u16) -> i32;
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        string_security_descriptor: *const u16,
+        string_sd_revision: u32,
+        security_descriptor: *mut *mut std::ffi::c_void,
+        security_descriptor_size: *mut u32,
+    ) -> i32;
+    fn GetSecurityDescriptorDacl(
+        p_security_descriptor: *mut std::ffi::c_void,
+        lpb_dacl_present: *mut i32,
+        p_dacl: *mut *mut std::ffi::c_void,
+        lpb_dacl_defaulted: *mut i32,
+    ) -> i32;
+    fn GetNamedSecurityInfoW(
+        p_object_name: *const u16,
+        object_type: u32,
+        security_info: u32,
+        ppsid_owner: *mut *mut std::ffi::c_void,
+        ppsid_group: *mut *mut std::ffi::c_void,
+        pp_dacl: *mut *mut std::ffi::c_void,
+        pp_sacl: *mut *mut std::ffi::c_void,
+        pp_security_descriptor: *mut *mut std::ffi::c_void,
+    ) -> u32;
+    fn SetNamedSecurityInfoW(
+        p_object_name: *const u16,
+        object_type: u32,
+        security_info: u32,
+        psid_owner: *mut std::ffi::c_void,
+        psid_group: *mut std::ffi::c_void,
+        p_dacl: *mut std::ffi::c_void,
+        p_sacl: *mut std::ffi::c_void,
+    ) -> u32;
+    fn EqualSid(p_sid1: *mut std::ffi::c_void, p_sid2: *mut std::ffi::c_void) -> i32;
+    fn CreateFileW(
+        lp_file_name: *const u16,
+        dw_desired_access: u32,
+        dw_share_mode: u32,
+        lp_security_attributes: *mut std::ffi::c_void,
+        dw_creation_disposition: u32,
+        dw_flags_and_attributes: u32,
+        h_template_file: *mut std::ffi::c_void,
+    ) -> *mut std::ffi::c_void;
+    fn WriteFile(
+        h_file: *mut std::ffi::c_void,
+        lp_buffer: *const u8,
+        n_number_of_bytes_to_write: u32,
+        lp_number_of_bytes_written: *mut u32,
+        lp_overlapped: *mut std::ffi::c_void,
+    ) -> i32;
+    fn FlushFileBuffers(h_file: *mut std::ffi::c_void) -> i32;
+    fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+    fn LocalFree(h_mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    fn GetLastError() -> u32;
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct SecurityAttributes {
+    n_length: u32,
+    lp_security_descriptor: *mut std::ffi::c_void,
+    b_inherit_handle: i32,
+}
+
+/// Generates a cryptographically secure 32-byte random token using OS CSPRNG.
+pub fn generate_secure_token() -> Result<[u8; 32], String> {
+    let mut token = [0u8; 32];
+    #[cfg(windows)]
+    {
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x00000002;
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                token.as_mut_ptr(),
+                token.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status != 0 {
+            return Err(format!(
+                "BCryptGenRandom failed with status: 0x{:08X}",
+                status
+            ));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        use std::fs::File;
+        use std::io::Read;
+        let mut f = File::open("/dev/urandom")
+            .map_err(|e| format!("Failed to open /dev/urandom for secure token: {e}"))?;
+        f.read_exact(&mut token)
+            .map_err(|e| format!("Failed to read 32 bytes from /dev/urandom: {e}"))?;
+    }
+    Ok(token)
+}
+
+/// Resolves the canonical path to the IPC token file: %LOCALAPPDATA%\FreeRemote\ipc_file_transfer.token
+pub fn get_ipc_token_path() -> PathBuf {
+    let base = if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
+        PathBuf::from(local_app_data)
+    } else if let Ok(user_profile) = env::var("USERPROFILE") {
+        PathBuf::from(user_profile).join("AppData").join("Local")
+    } else {
+        env::temp_dir()
+    };
+    base.join("FreeRemote").join("ipc_file_transfer.token")
+}
+
+#[cfg(windows)]
+fn to_wide_null(s: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn get_current_user_sid_string() -> Result<(String, Vec<u8>), String> {
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER: u32 = 1;
+
+    unsafe {
+        let mut token_handle: *mut std::ffi::c_void = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_handle) == 0 {
+            return Err(format!("OpenProcessToken failed: {}", GetLastError()));
+        }
+
+        let mut return_len: u32 = 0;
+        let _ = GetTokenInformation(
+            token_handle,
+            TOKEN_USER,
+            std::ptr::null_mut(),
+            0,
+            &mut return_len,
+        );
+        if return_len == 0 {
+            CloseHandle(token_handle);
+            return Err(format!(
+                "GetTokenInformation size query failed: {}",
+                GetLastError()
+            ));
+        }
+
+        let mut buffer = vec![0u8; return_len as usize];
+        if GetTokenInformation(
+            token_handle,
+            TOKEN_USER,
+            buffer.as_mut_ptr() as *mut std::ffi::c_void,
+            return_len,
+            &mut return_len,
+        ) == 0
+        {
+            CloseHandle(token_handle);
+            return Err(format!("GetTokenInformation failed: {}", GetLastError()));
+        }
+        CloseHandle(token_handle);
+
+        let sid_ptr = *(buffer.as_ptr() as *const *mut std::ffi::c_void);
+        if sid_ptr.is_null() {
+            return Err("TokenUser Sid pointer is null".to_string());
+        }
+
+        let mut string_sid_ptr: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(sid_ptr, &mut string_sid_ptr) == 0 {
+            return Err(format!("ConvertSidToStringSidW failed: {}", GetLastError()));
+        }
+
+        let mut len = 0;
+        while *string_sid_ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(string_sid_ptr, len);
+        let sid_string = String::from_utf16_lossy(slice);
+        LocalFree(string_sid_ptr as *mut std::ffi::c_void);
+
+        Ok((sid_string, buffer))
+    }
+}
+
+#[cfg(windows)]
+fn verify_safe_to_replace_token_file(
+    path: &Path,
+    expected_user_sid: *mut std::ffi::c_void,
+) -> Result<bool, String> {
+    use std::os::windows::fs::MetadataExt;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("Failed to query token file metadata: {e}")),
+    };
+
+    if !meta.is_file() {
+        return Err(format!(
+            "Existing token path {} is not a regular file",
+            path.display()
+        ));
+    }
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "Existing token path {} is a symbolic link",
+            path.display()
+        ));
+    }
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x00000400;
+    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(format!(
+            "Existing token path {} is a reparse point",
+            path.display()
+        ));
+    }
+
+    const SE_FILE_OBJECT: u32 = 1;
+    const OWNER_SECURITY_INFORMATION: u32 = 0x00000001;
+
+    let wide_path = to_wide_null(path.as_os_str());
+    unsafe {
+        let mut owner_sid: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut sec_desc: *mut std::ffi::c_void = std::ptr::null_mut();
+
+        let status = GetNamedSecurityInfoW(
+            wide_path.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner_sid,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sec_desc,
+        );
+
+        if status != 0 {
+            return Err(format!(
+                "GetNamedSecurityInfoW failed with error code: {}",
+                status
+            ));
+        }
+
+        let is_owner = EqualSid(owner_sid, expected_user_sid);
+        LocalFree(sec_desc);
+
+        if is_owner == 0 {
+            return Err(format!(
+                "Existing token file {} is not owned by current user",
+                path.display()
+            ));
+        }
+    }
+
+    Ok(true)
+}
+
+/// Atomically and securely creates the token file with restrictive permissions from creation.
+pub fn create_secure_token_file(token_path: &Path, token: &[u8; 32]) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+
+        // 1. Ensure parent directory exists and is safe
+        let parent = token_path
+            .parent()
+            .ok_or_else(|| "Token path has no parent directory".to_string())?;
+        if !parent.exists() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Failed to create token parent directory {}: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+
+        let parent_meta = std::fs::symlink_metadata(parent)
+            .map_err(|e| format!("Failed to query parent directory metadata: {e}"))?;
+        if parent_meta.file_type().is_symlink() || (parent_meta.file_attributes() & 0x00000400) != 0
+        {
+            return Err(format!(
+                "Token parent directory {} is a symbolic link or reparse point",
+                parent.display()
+            ));
+        }
+
+        // 2. Query current user SID
+        let (sid_string, token_user_buf) = get_current_user_sid_string()?;
+        let user_sid_ptr = unsafe { *(token_user_buf.as_ptr() as *const *mut std::ffi::c_void) };
+
+        // 3. Protect parent directory with restrictive DACL (D:P(A;OICI;GA;;;<UserSID>))
+        let dir_sddl = to_wide_null(std::ffi::OsStr::new(&format!(
+            "D:P(A;OICI;GA;;;{})",
+            sid_string
+        )));
+        unsafe {
+            let mut dir_sd: *mut std::ffi::c_void = std::ptr::null_mut();
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                dir_sddl.as_ptr(),
+                1,
+                &mut dir_sd,
+                std::ptr::null_mut(),
+            ) != 0
+            {
+                let mut dacl_present: i32 = 0;
+                let mut dacl_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                let mut dacl_defaulted: i32 = 0;
+                if GetSecurityDescriptorDacl(
+                    dir_sd,
+                    &mut dacl_present,
+                    &mut dacl_ptr,
+                    &mut dacl_defaulted,
+                ) != 0
+                    && dacl_present != 0
+                {
+                    let wide_parent = to_wide_null(parent.as_os_str());
+                    const SE_FILE_OBJECT: u32 = 1;
+                    const DACL_SECURITY_INFORMATION: u32 = 0x00000004;
+                    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x80000000;
+                    let _ = SetNamedSecurityInfoW(
+                        wide_parent.as_ptr() as *mut u16,
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        dacl_ptr,
+                        std::ptr::null_mut(),
+                    );
+                }
+                LocalFree(dir_sd);
+            }
+        }
+
+        // 4. Verify existing file before removing
+        let exists = verify_safe_to_replace_token_file(token_path, user_sid_ptr)?;
+        if exists {
+            std::fs::remove_file(token_path)
+                .map_err(|e| format!("Failed to remove previous token file: {e}"))?;
+        }
+
+        // 5. Build file SDDL: D:P(A;;GA;;;<UserSID>)
+        let file_sddl = to_wide_null(std::ffi::OsStr::new(&format!(
+            "D:P(A;;GA;;;{})",
+            sid_string
+        )));
+        unsafe {
+            let mut file_sd: *mut std::ffi::c_void = std::ptr::null_mut();
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                file_sddl.as_ptr(),
+                1,
+                &mut file_sd,
+                std::ptr::null_mut(),
+            ) == 0
+            {
+                return Err(format!(
+                    "ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {}",
+                    GetLastError()
+                ));
+            }
+
+            let mut sa = SecurityAttributes {
+                n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+                lp_security_descriptor: file_sd,
+                b_inherit_handle: 0,
+            };
+
+            let wide_file_path = to_wide_null(token_path.as_os_str());
+            const GENERIC_READ: u32 = 0x80000000;
+            const GENERIC_WRITE: u32 = 0x40000000;
+            const CREATE_NEW: u32 = 1;
+            const FILE_ATTRIBUTE_NORMAL: u32 = 0x00000080;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
+            const INVALID_HANDLE_VALUE: *mut std::ffi::c_void = -1isize as *mut std::ffi::c_void;
+
+            let handle = CreateFileW(
+                wide_file_path.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                &mut sa as *mut _ as *mut std::ffi::c_void,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            );
+
+            LocalFree(file_sd);
+
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(format!(
+                    "CreateFileW failed for {}: {}",
+                    token_path.display(),
+                    GetLastError()
+                ));
+            }
+
+            let mut written: u32 = 0;
+            let write_ok = WriteFile(
+                handle,
+                token.as_ptr(),
+                token.len() as u32,
+                &mut written,
+                std::ptr::null_mut(),
+            );
+
+            if write_ok == 0 || written != token.len() as u32 {
+                let err = GetLastError();
+                CloseHandle(handle);
+                let _ = std::fs::remove_file(token_path);
+                return Err(format!("WriteFile failed for token file: {}", err));
+            }
+
+            FlushFileBuffers(handle);
+            CloseHandle(handle);
+        }
+
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let parent = token_path
+            .parent()
+            .ok_or_else(|| "Token path has no parent directory".to_string())?;
+        if !parent.exists() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create parent dir: {e}"))?;
+        }
+        let dir_perms = std::fs::Permissions::from_mode(0o700);
+        let _ = std::fs::set_permissions(parent, dir_perms);
+
+        if token_path.exists() {
+            let meta = std::fs::symlink_metadata(token_path)
+                .map_err(|e| format!("Failed to read metadata: {e}"))?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err("Existing token path is symlink or not a regular file".to_string());
+            }
+            std::fs::remove_file(token_path)
+                .map_err(|e| format!("Failed to remove previous token file: {e}"))?;
+        }
+
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(token_path)
+            .map_err(|e| format!("Failed to create secure token file: {e}"))?;
+
+        file.write_all(token)
+            .map_err(|e| format!("Failed to write token: {e}"))?;
+        file.flush()
+            .map_err(|e| format!("Failed to flush token: {e}"))?;
+
+        Ok(())
+    }
+}
+
+/// RAII Guard that removes the token file when dropped (ensuring cleanup on shutdown).
+pub struct TokenFileGuard {
+    pub path: PathBuf,
+}
+
+impl TokenFileGuard {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl Drop for TokenFileGuard {
+    fn drop(&mut self) {
+        if self.path.exists() {
+            let _ = std::fs::remove_file(&self.path);
+            println!(
+                "[HOST:IPC_FILE] Cleaned up IPC token file: {}",
+                self.path.display()
+            );
+        }
+    }
+}
+
+/// Parses a 27-byte FRFT header.
+pub fn parse_frft_header(data: &[u8]) -> Result<FrftHeader, String> {
+    if data.len() < FRFT_HEADER_SIZE {
+        return Err(format!(
+            "Buffer length {} too short for FRFT header (min 27 bytes)",
+            data.len()
+        ));
+    }
+    if &data[0..4] != FRFT_MAGIC {
+        return Err(format!("Invalid FRFT magic: {:?}", &data[0..4]));
+    }
+    let transfer_id = u64::from_le_bytes(data[4..12].try_into().unwrap());
+    if transfer_id == 0 {
+        return Err("Transfer ID must be non-zero".to_string());
+    }
+    let packet_type_raw = data[12];
+    let packet_type = FrftPacketType::try_from(packet_type_raw)
+        .map_err(|_| format!("Unknown packet type: {}", packet_type_raw))?;
+    let payload_length = u32::from_le_bytes(data[13..17].try_into().unwrap());
+    if payload_length as usize > MAX_FRFT_DATA_PAYLOAD {
+        return Err(format!(
+            "Payload length {} exceeds maximum allowed ({})",
+            payload_length, MAX_FRFT_DATA_PAYLOAD
+        ));
+    }
+    let reserved = u16::from_le_bytes(data[17..19].try_into().unwrap());
+    if reserved != 0 {
+        return Err(format!("Reserved field must be 0, got {}", reserved));
+    }
+    let timestamp_ms = u64::from_le_bytes(data[19..27].try_into().unwrap());
+
+    Ok(FrftHeader {
+        transfer_id,
+        packet_type,
+        payload_length,
+        reserved,
+        timestamp_ms,
+    })
+}
+
+/// Validates an entire FRFT packet (header + payload) against Stage 1 protocol rules and bounds.
+pub fn validate_frft_packet(data: &[u8]) -> Result<FrftHeader, String> {
+    if data.len() < FRFT_HEADER_SIZE {
+        return Err(format!(
+            "Packet length {} too short for FRFT header (27 bytes)",
+            data.len()
+        ));
+    }
+    if data.len() > MAX_FRFT_PACKET_SIZE {
+        return Err(format!(
+            "Packet length {} exceeds maximum allowed ({} bytes)",
+            data.len(),
+            MAX_FRFT_PACKET_SIZE
+        ));
+    }
+
+    let header = parse_frft_header(&data[0..FRFT_HEADER_SIZE])?;
+    let expected_len = FRFT_HEADER_SIZE + header.payload_length as usize;
+    if data.len() != expected_len {
+        return Err(format!(
+            "Packet length mismatch: buffer is {} bytes, header indicates {} bytes",
+            data.len(),
+            expected_len
+        ));
+    }
+
+    let payload = &data[FRFT_HEADER_SIZE..];
+    match header.packet_type {
+        FrftPacketType::Offer => {
+            // Payload: FileSize(8) + Direction(1) + Sha256(32) + FileNameLength(2) + FileName(N)
+            if payload.len() < 44 || payload.len() > 43 + MAX_FILE_NAME_BYTES {
+                return Err(format!("Invalid Offer payload length: {}", payload.len()));
+            }
+            let file_size = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+            if file_size > MAX_FILE_SIZE {
+                return Err(format!("FileSize {} exceeds max allowed 2GB", file_size));
+            }
+            let direction = payload[8];
+            if direction != 1 && direction != 2 {
+                return Err(format!("Invalid TransferDirection: {}", direction));
+            }
+            let name_len = u16::from_le_bytes(payload[41..43].try_into().unwrap()) as usize;
+            if name_len == 0 || name_len > MAX_FILE_NAME_BYTES {
+                return Err(format!("Invalid FileNameLength: {}", name_len));
+            }
+            if payload.len() != 43 + name_len {
+                return Err(format!(
+                    "Offer payload length {} does not match 43 + name_len ({})",
+                    payload.len(),
+                    43 + name_len
+                ));
+            }
+            let file_name_bytes = &payload[43..43 + name_len];
+            std::str::from_utf8(file_name_bytes)
+                .map_err(|e| format!("Invalid UTF-8 in FileName: {}", e))?;
+        }
+        FrftPacketType::Response => {
+            if payload.len() != 1 {
+                return Err(format!(
+                    "Invalid Response payload length: {}",
+                    payload.len()
+                ));
+            }
+            let status = payload[0];
+            if !(1..=6).contains(&status) {
+                return Err(format!("Invalid ResponseStatus: {}", status));
+            }
+        }
+        FrftPacketType::Data => {
+            // Payload: ChunkIndex(4) + ChunkOffset(8) + ChunkLength(4) + Data(N)
+            if payload.len() < FRFT_CHUNK_METADATA_SIZE {
+                return Err(format!(
+                    "Data payload length {} shorter than chunk metadata (16 bytes)",
+                    payload.len()
+                ));
+            }
+            let _chunk_index = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+            let chunk_offset = u64::from_le_bytes(payload[4..12].try_into().unwrap());
+            let chunk_len = u32::from_le_bytes(payload[12..16].try_into().unwrap()) as usize;
+            if chunk_len == 0 || chunk_len > MAX_FRFT_CHUNK_DATA {
+                return Err(format!("Invalid ChunkLength: {}", chunk_len));
+            }
+            if payload.len() != FRFT_CHUNK_METADATA_SIZE + chunk_len {
+                return Err(format!(
+                    "Data payload length mismatch: expected {}, got {}",
+                    FRFT_CHUNK_METADATA_SIZE + chunk_len,
+                    payload.len()
+                ));
+            }
+            let end_offset = chunk_offset
+                .checked_add(chunk_len as u64)
+                .ok_or_else(|| "Chunk offset + chunk length causes integer overflow".to_string())?;
+            if end_offset > MAX_FILE_SIZE {
+                return Err(format!(
+                    "Chunk range [{}, {}) exceeds maximum file size ({} bytes)",
+                    chunk_offset, end_offset, MAX_FILE_SIZE
+                ));
+            }
+        }
+        FrftPacketType::Eof => {
+            // Stage 1 Parity: TotalChunks(4) + FinalSha256(32) = 36 bytes
+            if payload.len() != 36 {
+                return Err(format!(
+                    "Invalid Eof payload length: expected 36 bytes, got {}",
+                    payload.len()
+                ));
+            }
+        }
+        FrftPacketType::Ack => {
+            if payload.len() != 1 {
+                return Err(format!("Invalid Ack payload length: {}", payload.len()));
+            }
+            let status = payload[0];
+            if !(1..=3).contains(&status) {
+                return Err(format!("Invalid AckStatus: {}", status));
+            }
+        }
+        FrftPacketType::Cancel => {
+            if payload.len() != 1 {
+                return Err(format!("Invalid Cancel payload length: {}", payload.len()));
+            }
+            let reason = payload[0];
+            if !(1..=4).contains(&reason) {
+                return Err(format!("Invalid CancelReason: {}", reason));
+            }
+        }
+    }
+
+    Ok(header)
+}
+
+/// Helper to construct a valid 28-byte FRFT Cancel packet (27-byte header + 1-byte CancelReason).
+/// Reason codes: 1 = UserCancelled, 2 = Timeout, 3 = StorageError, 4 = ProtocolError.
+pub fn build_frft_cancel_packet(transfer_id: u64, reason: u8) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(FRFT_HEADER_SIZE + 1);
+    buf.extend_from_slice(FRFT_MAGIC);
+    buf.extend_from_slice(&transfer_id.to_le_bytes());
+    buf.push(FrftPacketType::Cancel as u8); // 6
+    buf.extend_from_slice(&1u32.to_le_bytes()); // Payload length = 1
+    buf.extend_from_slice(&0u16.to_le_bytes()); // Reserved = 0
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    buf.extend_from_slice(&now_ms.to_le_bytes()); // TimestampMs
+    buf.push(reason);
+    buf
+}
+
+pub const DEFAULT_IPC_BRIDGE_CAPACITY: usize = 64; // Max 64 packets in buffer (~4.19 MB max)
+pub const DEFAULT_IPC_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(10); // 10s wait for reconnect
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BridgeError {
+    Timeout(u64),
+    Closed,
+}
+
+impl std::fmt::Display for BridgeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BridgeError::Timeout(tid) => write!(f, "IPC Bridge timed out for transfer #{tid}"),
+            BridgeError::Closed => write!(f, "IPC Bridge closed"),
+        }
+    }
+}
+
+impl std::error::Error for BridgeError {}
+
+/// Persistent bounded bridge between Stream 5 (remote peer) and Windows IPC client.
+/// Buffers packets across disconnects/reconnects, applies backpressure to Stream 5 when full,
+/// enforces bounded memory, preserves strict FIFO packet ordering, and terminates transfers
+/// explicitly upon prolonged disconnect/timeout.
+pub struct IpcFileBridge {
+    inner: Arc<Mutex<IpcFileBridgeInner>>,
+    has_packet: Arc<Notify>,
+    has_space: Arc<Notify>,
+    active_stream5_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+    capacity: usize,
+    disconnect_timeout: Duration,
+}
+
+struct IpcFileBridgeInner {
+    queue: VecDeque<Vec<u8>>,
+    is_client_connected: bool,
+    active_transfer_id: Option<u64>,
+    watchdog_token: u64,
+}
+
+impl IpcFileBridge {
+    pub fn new(active_stream5_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>) -> Self {
+        Self::with_capacity(
+            active_stream5_tx,
+            DEFAULT_IPC_BRIDGE_CAPACITY,
+            DEFAULT_IPC_DISCONNECT_TIMEOUT,
+        )
+    }
+
+    pub fn with_capacity(
+        active_stream5_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+        capacity: usize,
+        disconnect_timeout: Duration,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(IpcFileBridgeInner {
+                queue: VecDeque::with_capacity(capacity),
+                is_client_connected: false,
+                active_transfer_id: None,
+                watchdog_token: 0,
+            })),
+            has_packet: Arc::new(Notify::new()),
+            has_space: Arc::new(Notify::new()),
+            active_stream5_tx,
+            capacity,
+            disconnect_timeout,
+        }
+    }
+
+    pub async fn set_client_connected(&self, connected: bool) {
+        let (should_spawn, token, tid) = {
+            let mut inner = self.inner.lock().await;
+            inner.is_client_connected = connected;
+            inner.watchdog_token = inner.watchdog_token.wrapping_add(1);
+            let token = inner.watchdog_token;
+            let tid = inner.active_transfer_id;
+            let has_packets = !inner.queue.is_empty();
+
+            if connected {
+                println!(
+                    "[HOST:IPC_BRIDGE] Windows IPC client connected. Ready to drain bridge buffer (current buffered: {}).",
+                    inner.queue.len()
+                );
+                self.has_packet.notify_waiters();
+                (false, token, tid)
+            } else {
+                println!(
+                    "[HOST:IPC_BRIDGE] Windows IPC client disconnected. Bounded bridge preserving {} buffered packets.",
+                    inner.queue.len()
+                );
+                (has_packets || tid.is_some(), token, tid)
+            }
+        };
+
+        if should_spawn {
+            self.spawn_watchdog(token, tid);
+        }
+    }
+
+    fn spawn_watchdog(&self, expected_token: u64, fallback_tid: Option<u64>) {
+        let inner_clone = self.inner.clone();
+        let s5_tx_clone = self.active_stream5_tx.clone();
+        let timeout_dur = self.disconnect_timeout;
+        let has_space_clone = self.has_space.clone();
+
+        tokio::spawn(async move {
+            tokio::time::sleep(timeout_dur).await;
+
+            let cancel_packet_opt = {
+                let mut inner = inner_clone.lock().await;
+                if inner.watchdog_token == expected_token && !inner.is_client_connected {
+                    let tid = inner.active_transfer_id.or(fallback_tid);
+                    if let Some(t) = tid {
+                        eprintln!(
+                            "[HOST:IPC_BRIDGE:TIMEOUT] Windows IPC client failed to reconnect within {}s for transfer #{t}. Explicitly cancelling.",
+                            timeout_dur.as_secs_f32()
+                        );
+                        inner.queue.clear();
+                        inner.active_transfer_id = None;
+                        has_space_clone.notify_waiters();
+                        Some((t, build_frft_cancel_packet(t, 2))) // 2 = Timeout
+                    } else if !inner.queue.is_empty() {
+                        eprintln!(
+                            "[HOST:IPC_BRIDGE:TIMEOUT] Windows IPC client failed to reconnect within {}s. Clearing {} buffered packets.",
+                            timeout_dur.as_secs_f32(),
+                            inner.queue.len()
+                        );
+                        inner.queue.clear();
+                        has_space_clone.notify_waiters();
+                        None
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+
+            if let Some((tid, cancel_pkt)) = cancel_packet_opt {
+                let tx_opt = {
+                    let lock = s5_tx_clone.lock().await;
+                    lock.clone()
+                };
+                if let Some(tx) = tx_opt {
+                    if let Err(e) = tx.send(cancel_pkt).await {
+                        eprintln!(
+                            "[HOST:IPC_BRIDGE:WARN] Failed to send FRFT_CANCEL to Stream 5: {e}"
+                        );
+                    } else {
+                        println!("[HOST:IPC_BRIDGE] Explicit FRFT_CANCEL(Timeout) dispatched to Stream 5 for transfer #{tid}.");
+                    }
+                }
+            }
+        });
+    }
+
+    pub async fn push_from_stream5(&self, packet: Vec<u8>) -> Result<(), BridgeError> {
+        let transfer_id = if packet.len() >= 12 && &packet[0..4] == FRFT_MAGIC {
+            u64::from_le_bytes(packet[4..12].try_into().unwrap())
+        } else {
+            0
+        };
+
+        let start_time = Instant::now();
+        let mut pending_packet = Some(packet);
+
+        loop {
+            let (is_full, need_watchdog, w_token) = {
+                let mut inner = self.inner.lock().await;
+                if inner.queue.len() < self.capacity {
+                    let first_packet = inner.queue.is_empty();
+                    let pkt = pending_packet.take().expect("packet already taken");
+                    inner.queue.push_back(pkt);
+                    if transfer_id != 0 {
+                        inner.active_transfer_id = Some(transfer_id);
+                    }
+                    self.has_packet.notify_one();
+
+                    let need_watchdog = first_packet && !inner.is_client_connected;
+                    if need_watchdog {
+                        inner.watchdog_token = inner.watchdog_token.wrapping_add(1);
+                    }
+                    let w_token = inner.watchdog_token;
+                    (false, need_watchdog, w_token)
+                } else {
+                    (true, false, 0)
+                }
+            };
+
+            if !is_full {
+                if need_watchdog {
+                    self.spawn_watchdog(w_token, Some(transfer_id));
+                }
+                return Ok(());
+            }
+
+            // Buffer full: enforce bounded memory and wait for space (backpressure)
+            let elapsed = start_time.elapsed();
+            if elapsed >= self.disconnect_timeout {
+                eprintln!(
+                    "[HOST:IPC_BRIDGE:BACKPRESSURE] Buffer capacity ({}) exceeded and timeout ({}s) reached for transfer #{transfer_id}. Explicitly cancelling.",
+                    self.capacity,
+                    self.disconnect_timeout.as_secs_f32()
+                );
+                let cancel_pkt = build_frft_cancel_packet(transfer_id, 2);
+                {
+                    let mut inner = self.inner.lock().await;
+                    inner.queue.clear();
+                    inner.active_transfer_id = None;
+                    self.has_space.notify_waiters();
+                }
+                let tx_opt = {
+                    let lock = self.active_stream5_tx.lock().await;
+                    lock.clone()
+                };
+                if let Some(tx) = tx_opt {
+                    let _ = tx.send(cancel_pkt).await;
+                }
+                return Err(BridgeError::Timeout(transfer_id));
+            }
+
+            let remaining = self.disconnect_timeout - elapsed;
+            let notified = self.has_space.notified();
+            if timeout(remaining, notified).await.is_err() {
+                eprintln!(
+                    "[HOST:IPC_BRIDGE:BACKPRESSURE] Timed out waiting for space in bridge buffer for transfer #{transfer_id}."
+                );
+                let cancel_pkt = build_frft_cancel_packet(transfer_id, 2);
+                {
+                    let mut inner = self.inner.lock().await;
+                    inner.queue.clear();
+                    inner.active_transfer_id = None;
+                    self.has_space.notify_waiters();
+                }
+                let tx_opt = {
+                    let lock = self.active_stream5_tx.lock().await;
+                    lock.clone()
+                };
+                if let Some(tx) = tx_opt {
+                    let _ = tx.send(cancel_pkt).await;
+                }
+                return Err(BridgeError::Timeout(transfer_id));
+            }
+        }
+    }
+
+    pub async fn pop_for_client(&self) -> Result<Vec<u8>, BridgeError> {
+        loop {
+            {
+                let mut inner = self.inner.lock().await;
+                if let Some(pkt) = inner.queue.pop_front() {
+                    if pkt.len() >= 13 {
+                        let ptype = pkt[12];
+                        if ptype == FrftPacketType::Ack as u8
+                            || ptype == FrftPacketType::Cancel as u8
+                        {
+                            inner.active_transfer_id = None;
+                        }
+                    }
+                    self.has_space.notify_one();
+                    return Ok(pkt);
+                }
+            }
+
+            self.has_packet.notified().await;
+        }
+    }
+
+    pub async fn requeue_unwritten(&self, packet: Vec<u8>) {
+        let mut inner = self.inner.lock().await;
+        inner.queue.push_front(packet);
+        println!(
+            "[HOST:IPC_BRIDGE] Requeued unwritten packet to front of buffer (queue length: {}).",
+            inner.queue.len()
+        );
+    }
+
+    pub async fn push_for_client(&self, packet: Vec<u8>) {
+        let mut inner = self.inner.lock().await;
+        inner.queue.push_back(packet);
+        self.has_packet.notify_one();
+    }
+
+    pub async fn len(&self) -> usize {
+        let inner = self.inner.lock().await;
+        inner.queue.len()
+    }
+
+    pub async fn is_empty(&self) -> bool {
+        let inner = self.inner.lock().await;
+        inner.queue.is_empty()
+    }
+
+    pub async fn is_client_connected(&self) -> bool {
+        let inner = self.inner.lock().await;
+        inner.is_client_connected
+    }
+
+    pub async fn active_transfer_id(&self) -> Option<u64> {
+        let inner = self.inner.lock().await;
+        inner.active_transfer_id
+    }
+
+    pub async fn clear(&self) {
+        let mut inner = self.inner.lock().await;
+        inner.queue.clear();
+        inner.active_transfer_id = None;
+        self.has_space.notify_waiters();
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = env::args().collect();
@@ -211,9 +1275,9 @@ async fn main() -> Result<()> {
             run_host(once).await?;
         }
         "client" => {
-            let addr_input = args
-                .get(2)
-                .ok_or_else(|| anyhow!("Usage: cargo run -- client '<endpoint-addr-hex-or-json>'"))?;
+            let addr_input = args.get(2).ok_or_else(|| {
+                anyhow!("Usage: cargo run -- client '<endpoint-addr-hex-or-json>'")
+            })?;
             println!("============================================================");
             println!("  FreeRemote Milestone 1: iroh Client Peer                  ");
             println!("============================================================");
@@ -292,10 +1356,18 @@ fn log_transport_path(conn: &iroh::endpoint::Connection, prefix: &str) {
         };
 
         if is_selected {
-            println!("{prefix} Active Selected Path: [{transport_type}] Remote: {} (RTT: {:.2}ms)", path.remote_addr(), rtt_ms);
+            println!(
+                "{prefix} Active Selected Path: [{transport_type}] Remote: {} (RTT: {:.2}ms)",
+                path.remote_addr(),
+                rtt_ms
+            );
             selected_logged = true;
         } else {
-            println!("{prefix} Candidate Path: [{transport_type}] Remote: {} (RTT: {:.2}ms)", path.remote_addr(), rtt_ms);
+            println!(
+                "{prefix} Candidate Path: [{transport_type}] Remote: {} (RTT: {:.2}ms)",
+                path.remote_addr(),
+                rtt_ms
+            );
         }
     }
 
@@ -319,8 +1391,8 @@ async fn run_demo() -> Result<()> {
     println!("[HOST:READY] Host Public ID: {host_id}");
     println!("[HOST:READY] Direct Addrs count: {}", host_addr.addrs.len());
 
-    let host_addr_serialized = serde_json::to_string(&host_addr)
-        .context("Failed to serialize host EndpointAddr")?;
+    let host_addr_serialized =
+        serde_json::to_string(&host_addr).context("Failed to serialize host EndpointAddr")?;
 
     let client_endpoint = Endpoint::builder(presets::N0)
         .alpns(vec![ALPN.to_vec()])
@@ -344,7 +1416,9 @@ async fn run_demo() -> Result<()> {
             .context("QUIC handshake failed on host")?;
 
         let connected_client_id: EndpointId = host_conn.remote_id();
-        println!("[HOST:AUTH] Authenticated peer connection from EndpointId: {connected_client_id}");
+        println!(
+            "[HOST:AUTH] Authenticated peer connection from EndpointId: {connected_client_id}"
+        );
         log_transport_path(&host_conn, "[HOST:NET]");
 
         // Stream 1: Receive from client, send reply
@@ -360,9 +1434,7 @@ async fn run_demo() -> Result<()> {
         let client_msg = String::from_utf8(client_msg_raw)?;
         println!("[HOST:RECV] Received from client: \"{client_msg}\"");
 
-        let host_reply = format!(
-            "FreeRemote::Pong: Host verified client ({connected_client_id})"
-        );
+        let host_reply = format!("FreeRemote::Pong: Host verified client ({connected_client_id})");
         host_send1.write_all(host_reply.as_bytes()).await?;
         host_send1.finish()?;
         println!("[HOST:SEND] Sent reply on stream 1: \"{host_reply}\"");
@@ -398,12 +1470,18 @@ async fn run_demo() -> Result<()> {
 
     let client_task = tokio::spawn(async move {
         let target_addr: EndpointAddr = serde_json::from_str(&host_addr_serialized)?;
-        println!("[CLIENT:DIAL] Connecting to target peer ID: {}...", target_addr.id);
+        println!(
+            "[CLIENT:DIAL] Connecting to target peer ID: {}...",
+            target_addr.id
+        );
 
-        let client_conn = timeout(CONNECT_TIMEOUT, client_endpoint.connect(target_addr.clone(), ALPN))
-            .await
-            .context("Client connection timed out")?
-            .context("Client connection failed")?;
+        let client_conn = timeout(
+            CONNECT_TIMEOUT,
+            client_endpoint.connect(target_addr.clone(), ALPN),
+        )
+        .await
+        .context("Client connection timed out")?
+        .context("Client connection failed")?;
 
         let verified_host_id: EndpointId = client_conn.remote_id();
         println!("[CLIENT:AUTH] Connected and authenticated host EndpointId: {verified_host_id}");
@@ -488,24 +1566,60 @@ async fn run_host(single_session: bool) -> Result<()> {
         run_ipc_server(ipc_tx_clone, ipc_input_tx_clone).await;
     });
 
+    // 2. Start authenticated local loopback IPC listener on 127.0.0.1:49154 for File Transfer
+    let token = Arc::new(
+        generate_secure_token().map_err(|e| anyhow!("Failed to generate secure token: {e}"))?,
+    );
+    let token_path = get_ipc_token_path();
+    create_secure_token_file(&token_path, &token)
+        .map_err(|e| anyhow!("Failed to securely create token file: {e}"))?;
+    println!(
+        "[HOST:IPC_FILE] Generated 32-byte session token at {}",
+        token_path.display()
+    );
+    let _token_guard = TokenFileGuard::new(token_path.clone());
+
+    let active_stream5_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>> = Arc::new(Mutex::new(None));
+    let bridge = Arc::new(IpcFileBridge::new(active_stream5_tx.clone()));
+    let active_ipc_file_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>> = Arc::new(Mutex::new(None));
+    let ipc_file_tx_clone = active_stream5_tx.clone();
+    let bridge_server_clone = bridge.clone();
+    let ipc_file_rx_clone = active_ipc_file_tx.clone();
+    let token_clone = token.clone();
+    tokio::spawn(async move {
+        run_file_transfer_ipc_server(
+            token_clone,
+            ipc_file_tx_clone,
+            bridge_server_clone,
+            ipc_file_rx_clone,
+        )
+        .await;
+    });
+
     // Check online status / relay discovery
     println!("[HOST:INIT] Contacting home relay for WAN reachability coordinates...");
-    if timeout(RELAY_DISCOVERY_TIMEOUT, host_endpoint.online()).await.is_ok() {
+    if timeout(RELAY_DISCOVERY_TIMEOUT, host_endpoint.online())
+        .await
+        .is_ok()
+    {
         println!("[HOST:ONLINE] Relay coordinates successfully obtained.");
     } else {
         println!("[HOST:NOTICE] Relay discovery did not complete within {}s (proceeding with direct local IPs).", RELAY_DISCOVERY_TIMEOUT.as_secs());
     }
 
     let host_addr: EndpointAddr = host_endpoint.addr();
-    let json_addr = serde_json::to_string(&host_addr)
-        .context("Failed to serialize EndpointAddr to JSON")?;
+    let json_addr =
+        serde_json::to_string(&host_addr).context("Failed to serialize EndpointAddr to JSON")?;
     let hex_addr = bytes_to_hex(json_addr.as_bytes());
 
     println!("============================================================");
     println!("  FreeRemote Host Online & Ready for Remote Connection      ");
     println!("============================================================");
     println!("[HOST:ID] Public Endpoint ID: {host_id}");
-    println!("[HOST:ADDRS] Direct socket addresses: {}", host_addr.addrs.len());
+    println!(
+        "[HOST:ADDRS] Direct socket addresses: {}",
+        host_addr.addrs.len()
+    );
     println!("------------------------------------------------------------");
     println!("  CONNECTION STRING FOR REMOTE CLIENT:");
     println!("  (Option A: Compact Hex - recommended for command line / chat)");
@@ -516,17 +1630,29 @@ async fn run_host(single_session: bool) -> Result<()> {
     println!("------------------------------------------------------------");
     println!("[HOST:LISTEN] Waiting for incoming client connection... (Press Ctrl+C to stop)");
 
+    let mut ctrl_c = std::pin::pin!(tokio::signal::ctrl_c());
+
     loop {
-        // Wait indefinitely for an incoming connection
-        let incoming = match host_endpoint.accept().await {
-            Some(inc) => inc,
-            None => {
-                println!("[HOST:INFO] Host endpoint shut down.");
+        // Wait indefinitely for an incoming connection or Ctrl+C
+        let incoming = tokio::select! {
+            inc_opt = host_endpoint.accept() => {
+                match inc_opt {
+                    Some(inc) => inc,
+                    None => {
+                        println!("[HOST:INFO] Host endpoint shut down.");
+                        break;
+                    }
+                }
+            }
+            _ = &mut ctrl_c => {
+                println!("\n[HOST:SHUTDOWN] Ctrl+C received, shutting down host gracefully...");
                 break;
             }
         };
 
-        println!("[HOST:CONNECTING] Incoming connection detected. Negotiating QUIC TLS 1.3 handshake...");
+        println!(
+            "[HOST:CONNECTING] Incoming connection detected. Negotiating QUIC TLS 1.3 handshake..."
+        );
         let conn_result = timeout(CONNECT_TIMEOUT, incoming).await;
         let host_conn = match conn_result {
             Ok(Ok(c)) => c,
@@ -535,7 +1661,10 @@ async fn run_host(single_session: bool) -> Result<()> {
                 continue;
             }
             Err(_) => {
-                eprintln!("[HOST:ERROR] Handshake timed out after {}s", CONNECT_TIMEOUT.as_secs());
+                eprintln!(
+                    "[HOST:ERROR] Handshake timed out after {}s",
+                    CONNECT_TIMEOUT.as_secs()
+                );
                 continue;
             }
         };
@@ -549,12 +1678,18 @@ async fn run_host(single_session: bool) -> Result<()> {
         // Handle the session
         let session_stream_tx = active_stream_tx.clone();
         let session_ipc_input_tx = active_ipc_input_tx.clone();
+        let session_stream5_tx = active_stream5_tx.clone();
+        let session_bridge = bridge.clone();
         if let Err(e) = handle_host_session(
             &host_conn,
             client_peer_id,
             session_stream_tx,
             session_ipc_input_tx,
-        ).await {
+            session_stream5_tx,
+            session_bridge,
+        )
+        .await
+        {
             eprintln!("[HOST:ERROR] Session encountered error: {e}");
         }
 
@@ -562,7 +1697,9 @@ async fn run_host(single_session: bool) -> Result<()> {
             println!("[HOST:DONE] Single-session completed. Shutting down.");
             break;
         } else {
-            println!("\n[HOST:LISTEN] Session ended. Waiting for next incoming client connection...");
+            println!(
+                "\n[HOST:LISTEN] Session ended. Waiting for next incoming client connection..."
+            );
         }
     }
 
@@ -576,7 +1713,13 @@ async fn run_ipc_server(
     active_stream_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
     active_ipc_input_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
 ) {
-    run_ipc_server_on("127.0.0.1:49152", active_stream_tx, active_ipc_input_tx, None).await;
+    run_ipc_server_on(
+        "127.0.0.1:49152",
+        active_stream_tx,
+        active_ipc_input_tx,
+        None,
+    )
+    .await;
 }
 
 /// Generalized loopback IPC listener supporting custom bind address and port notification for testing.
@@ -589,7 +1732,10 @@ async fn run_ipc_server_on(
     let listener = match tokio::net::TcpListener::bind(bind_addr).await {
         Ok(l) => {
             if let Ok(local) = l.local_addr() {
-                println!("[HOST:IPC] Local loopback IPC server listening on {} (Ready for Windows app)", local);
+                println!(
+                    "[HOST:IPC] Local loopback IPC server listening on {} (Ready for Windows app)",
+                    local
+                );
                 if let Some(tx) = port_tx {
                     let _ = tx.send(local.port());
                 }
@@ -604,7 +1750,8 @@ async fn run_ipc_server_on(
 
     static CONNECTION_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let active_conn_id: Arc<Mutex<u64>> = Arc::new(Mutex::new(0));
-    let active_abort: Arc<Mutex<Option<tokio::sync::broadcast::Sender<()>>>> = Arc::new(Mutex::new(None));
+    let active_abort: Arc<Mutex<Option<tokio::sync::broadcast::Sender<()>>>> =
+        Arc::new(Mutex::new(None));
 
     loop {
         let (socket, peer_addr) = match listener.accept().await {
@@ -752,11 +1899,355 @@ async fn run_ipc_server_on(
     }
 }
 
+/// Continuous authenticated local full-duplex TCP IPC listener on 127.0.0.1:49154
+/// for Windows File Transfer protocol bridge.
+pub async fn run_file_transfer_ipc_server(
+    token: Arc<[u8; 32]>,
+    active_stream5_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+    bridge: Arc<IpcFileBridge>,
+    active_ipc_file_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+) {
+    run_file_transfer_ipc_server_with_bridge_on(
+        "127.0.0.1:49154",
+        token,
+        active_stream5_tx,
+        bridge,
+        active_ipc_file_tx,
+        None,
+    )
+    .await;
+}
+
+/// Generalized file transfer IPC listener supporting custom bind address and port notification for testing.
+/// Preserves legacy 5-argument signature by creating an internal IpcFileBridge.
+pub async fn run_file_transfer_ipc_server_on(
+    bind_addr: &str,
+    token: Arc<[u8; 32]>,
+    active_stream5_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+    active_ipc_file_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+    port_tx: Option<oneshot::Sender<u16>>,
+) {
+    let bridge = Arc::new(IpcFileBridge::new(active_stream5_tx.clone()));
+    run_file_transfer_ipc_server_with_bridge_custom(
+        bind_addr,
+        token,
+        active_stream5_tx,
+        bridge,
+        active_ipc_file_tx,
+        port_tx,
+        IPC_AUTH_TIMEOUT,
+    )
+    .await;
+}
+
+/// Generalized file transfer IPC listener with caller-provided IpcFileBridge.
+pub async fn run_file_transfer_ipc_server_with_bridge_on(
+    bind_addr: &str,
+    token: Arc<[u8; 32]>,
+    active_stream5_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+    bridge: Arc<IpcFileBridge>,
+    active_ipc_file_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+    port_tx: Option<oneshot::Sender<u16>>,
+) {
+    run_file_transfer_ipc_server_with_bridge_custom(
+        bind_addr,
+        token,
+        active_stream5_tx,
+        bridge,
+        active_ipc_file_tx,
+        port_tx,
+        IPC_AUTH_TIMEOUT,
+    )
+    .await;
+}
+
+/// Fully configurable file transfer IPC listener with custom authentication timeout.
+pub async fn run_file_transfer_ipc_server_custom(
+    bind_addr: &str,
+    token: Arc<[u8; 32]>,
+    active_stream5_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+    active_ipc_file_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+    port_tx: Option<oneshot::Sender<u16>>,
+    auth_timeout: Duration,
+) {
+    let bridge = Arc::new(IpcFileBridge::new(active_stream5_tx.clone()));
+    run_file_transfer_ipc_server_with_bridge_custom(
+        bind_addr,
+        token,
+        active_stream5_tx,
+        bridge,
+        active_ipc_file_tx,
+        port_tx,
+        auth_timeout,
+    )
+    .await;
+}
+
+/// Fully configurable file transfer IPC listener with custom IpcFileBridge and authentication timeout.
+pub async fn run_file_transfer_ipc_server_with_bridge_custom(
+    bind_addr: &str,
+    token: Arc<[u8; 32]>,
+    active_stream5_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+    bridge: Arc<IpcFileBridge>,
+    active_ipc_file_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+    port_tx: Option<oneshot::Sender<u16>>,
+    auth_timeout: Duration,
+) {
+    let listener = match tokio::net::TcpListener::bind(bind_addr).await {
+        Ok(l) => {
+            if let Ok(local) = l.local_addr() {
+                println!(
+                    "[HOST:IPC_FILE] Local loopback file transfer IPC server listening on {} (Ready for Windows app)",
+                    local
+                );
+                if let Some(tx) = port_tx {
+                    let _ = tx.send(local.port());
+                }
+            }
+            l
+        }
+        Err(e) => {
+            eprintln!(
+                "[HOST:IPC_FILE:FATAL] Failed to bind local TCP listener on {bind_addr}: {e}"
+            );
+            return;
+        }
+    };
+
+    static CONNECTION_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let active_conn_id: Arc<Mutex<u64>> = Arc::new(Mutex::new(0));
+    let active_abort: Arc<Mutex<Option<tokio::sync::broadcast::Sender<()>>>> =
+        Arc::new(Mutex::new(None));
+
+    loop {
+        let (socket, peer_addr) = match listener.accept().await {
+            Ok(res) => res,
+            Err(e) => {
+                eprintln!("[HOST:IPC_FILE] Error accepting TCP connection: {e}");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+        };
+
+        let conn_id = CONNECTION_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        println!(
+            "[HOST:IPC_FILE] Windows application connected from {peer_addr} (conn #{conn_id}). Authenticating..."
+        );
+
+        let (mut read_half, mut write_half) = socket.into_split();
+        let mut auth_buf = [0u8; IPC_AUTH_PACKET_LEN];
+        let auth_res = timeout(auth_timeout, read_half.read_exact(&mut auth_buf)).await;
+
+        match auth_res {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                eprintln!("[HOST:IPC_FILE:AUTH] Error reading handshake from {peer_addr}: {e}");
+                continue;
+            }
+            Err(_) => {
+                eprintln!(
+                    "[HOST:IPC_FILE:AUTH] Handshake timed out after {}s for {peer_addr}",
+                    auth_timeout.as_secs_f32()
+                );
+                continue;
+            }
+        }
+
+        if &auth_buf[0..4] != IPC_AUTH_MAGIC {
+            eprintln!(
+                "[HOST:IPC_FILE:AUTH] Invalid handshake magic from {peer_addr}: {:?}",
+                &auth_buf[0..4]
+            );
+            continue;
+        }
+
+        let received_token: &[u8; 32] = auth_buf[4..36].try_into().unwrap();
+        if !constant_time_eq_32(received_token, &token) {
+            eprintln!("[HOST:IPC_FILE:AUTH] Token mismatch from {peer_addr}! Connection rejected.");
+            continue;
+        }
+
+        // Acknowledge authentication with FRAK
+        if let Err(e) = write_half.write_all(IPC_AUTH_ACK).await {
+            eprintln!("[HOST:IPC_FILE:AUTH] Error sending FRAK to {peer_addr}: {e}");
+            continue;
+        }
+        if let Err(e) = write_half.flush().await {
+            eprintln!("[HOST:IPC_FILE:AUTH] Error flushing FRAK to {peer_addr}: {e}");
+            continue;
+        }
+        println!("[HOST:IPC_FILE:AUTH] Client #{conn_id} authenticated successfully with FRAK.");
+
+        // Safe replacement: if an existing client task is running, cancel it
+        let (abort_tx, mut abort_rx_reader) = tokio::sync::broadcast::channel::<()>(1);
+        let mut abort_rx_writer = abort_tx.subscribe();
+        {
+            let mut lock = active_abort.lock().await;
+            if let Some(prev_abort) = lock.take() {
+                let _ = prev_abort.send(());
+            }
+            *lock = Some(abort_tx.clone());
+
+            let mut id_lock = active_conn_id.lock().await;
+            *id_lock = conn_id;
+        }
+
+        // Notify bridge that Windows IPC client is authenticated and connected
+        bridge.set_client_connected(true).await;
+
+        // Setup channel for forwarding file packets from legacy active_ipc_file_tx to bridge
+        let (ipc_file_tx, mut ipc_file_rx) = mpsc::channel::<Vec<u8>>(64);
+        {
+            let mut lock = active_ipc_file_tx.lock().await;
+            *lock = Some(ipc_file_tx);
+        }
+
+        let bridge_fwd = bridge.clone();
+        tokio::spawn(async move {
+            while let Some(pkt) = ipc_file_rx.recv().await {
+                bridge_fwd.push_for_client(pkt).await;
+            }
+        });
+
+        let stream5_tx_clone = active_stream5_tx.clone();
+        let active_ipc_file_tx_clone = active_ipc_file_tx.clone();
+        let active_conn_id_clone = active_conn_id.clone();
+        let abort_tx_clone = abort_tx.clone();
+        let bridge_writer = bridge.clone();
+
+        // 1. Writer task: sends packets (Rust -> Windows TCP)
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = abort_rx_writer.recv() => {
+                        break;
+                    }
+                    packet_res = bridge_writer.pop_for_client() => {
+                        match packet_res {
+                            Ok(packet) => {
+                                if let Err(e) = write_half.write_all(&packet).await {
+                                    eprintln!("[HOST:IPC_FILE] Error writing packet to Windows TCP: {e}");
+                                    bridge_writer.requeue_unwritten(packet).await;
+                                    let _ = abort_tx_clone.send(());
+                                    break;
+                                }
+                                if let Err(e) = write_half.flush().await {
+                                    eprintln!("[HOST:IPC_FILE] Error flushing packet to Windows TCP: {e}");
+                                    let _ = abort_tx_clone.send(());
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        // 2. Reader task: receives packets (Windows TCP -> Rust -> Stream 5)
+        let bridge_reader = bridge.clone();
+        tokio::spawn(async move {
+            let mut header_buf = [0u8; FRFT_HEADER_SIZE];
+
+            loop {
+                tokio::select! {
+                    _ = abort_rx_reader.recv() => {
+                        println!("[HOST:IPC_FILE] Replaced by newer Windows file transfer client connection.");
+                        break;
+                    }
+                    read_res = read_half.read_exact(&mut header_buf) => {
+                        if let Err(e) = read_res {
+                            println!("[HOST:IPC_FILE] Windows client disconnected ({e}).");
+                            let _ = abort_tx.send(());
+                            break;
+                        }
+
+                        // Validate Magic "FRFT"
+                        if &header_buf[0..4] != FRFT_MAGIC {
+                            eprintln!(
+                                "[HOST:IPC_FILE:ERROR] Invalid magic: {:?}, closing connection.",
+                                &header_buf[0..4]
+                            );
+                            let _ = abort_tx.send(());
+                            break;
+                        }
+
+                        let payload_len = u32::from_le_bytes(header_buf[13..17].try_into().unwrap()) as usize;
+                        if payload_len > MAX_FRFT_DATA_PAYLOAD {
+                            eprintln!(
+                                "[HOST:IPC_FILE:ERROR] Payload len {payload_len} exceeds max {MAX_FRFT_DATA_PAYLOAD}, closing connection."
+                            );
+                            let _ = abort_tx.send(());
+                            break;
+                        }
+
+                        let mut packet = vec![0u8; FRFT_HEADER_SIZE + payload_len];
+                        packet[0..FRFT_HEADER_SIZE].copy_from_slice(&header_buf);
+
+                        if payload_len > 0 {
+                            if let Err(e) = read_half.read_exact(&mut packet[FRFT_HEADER_SIZE..]).await {
+                                eprintln!("[HOST:IPC_FILE:ERROR] Incomplete payload from Windows client: {e}");
+                                let _ = abort_tx.send(());
+                                break;
+                            }
+                        }
+
+                        // Validate packet structure and boundaries
+                        match validate_frft_packet(&packet) {
+                            Ok(hdr) => {
+                                println!(
+                                    "[HOST:IPC_FILE] Validated FRFT {:?} (transfer #{}) from Windows",
+                                    hdr.packet_type, hdr.transfer_id
+                                );
+                                let tx_opt = {
+                                    let lock = stream5_tx_clone.lock().await;
+                                    lock.clone()
+                                };
+
+                                if let Some(tx) = tx_opt {
+                                    if let Err(e) = tx.send(packet).await {
+                                        eprintln!("[HOST:IPC_FILE:WARN] Stream 5 forward channel closed: {e}");
+                                        let cancel_pkt = build_frft_cancel_packet(hdr.transfer_id, 2);
+                                        bridge_reader.push_for_client(cancel_pkt).await;
+                                    }
+                                } else {
+                                    println!("[HOST:IPC_FILE:WARN] Stream 5 not active, sending Cancel to Windows.");
+                                    let cancel_pkt = build_frft_cancel_packet(hdr.transfer_id, 2);
+                                    bridge_reader.push_for_client(cancel_pkt).await;
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("[HOST:IPC_FILE:WARN] Malformed packet from Windows client dropped: {err}");
+                                // Drop malformed packet, continue reading subsequent packets
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Cleanup active file tx and notify bridge if this connection is disconnected
+            {
+                let mut id_lock = active_conn_id_clone.lock().await;
+                if *id_lock == conn_id {
+                    *id_lock = 0;
+                    let mut lock = active_ipc_file_tx_clone.lock().await;
+                    *lock = None;
+                    bridge_reader.set_client_connected(false).await;
+                }
+            }
+        });
+    }
+}
+
 async fn handle_host_session(
     conn: &iroh::endpoint::Connection,
     client_id: EndpointId,
     active_stream_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
     active_ipc_input_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+    active_stream5_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+    bridge: Arc<IpcFileBridge>,
 ) -> Result<()> {
     // 1. Stream 1: Accept client stream
     println!("[HOST:STREAM1] Awaiting client-initiated bidirectional stream...");
@@ -770,13 +2261,12 @@ async fn handle_host_session(
         .context("Timed out reading client message")?
         .context("Failed to read from stream 1")?;
 
-    let client_msg = String::from_utf8(client_msg_bytes)
-        .context("Client message was not valid UTF-8")?;
+    let client_msg =
+        String::from_utf8(client_msg_bytes).context("Client message was not valid UTF-8")?;
     println!("[HOST:RECV] Received from Client: \"{client_msg}\"");
 
-    let host_reply = format!(
-        "FreeRemote::HostEcho: Received your payload! Verified Client ID: [{client_id}]"
-    );
+    let host_reply =
+        format!("FreeRemote::HostEcho: Received your payload! Verified Client ID: [{client_id}]");
     host_send1.write_all(host_reply.as_bytes()).await?;
     host_send1.finish()?;
     println!("[HOST:SEND] Reply sent on stream 1: \"{host_reply}\"");
@@ -801,8 +2291,7 @@ async fn handle_host_session(
         .context("Timed out reading reverse ack from client")?
         .context("Failed to read reverse ack")?;
 
-    let ack_msg = String::from_utf8(ack_bytes)
-        .context("Reverse ack was not valid UTF-8")?;
+    let ack_msg = String::from_utf8(ack_bytes).context("Reverse ack was not valid UTF-8")?;
     println!("[HOST:RECV] Reverse ack from Client: \"{ack_msg}\"");
 
     // Final transport status
@@ -821,10 +2310,12 @@ async fn handle_host_session(
     // Send the exact 16-byte ready beacon to unblock Android acceptBi immediately
     const STREAM3_BEACON: &[u8; 16] = b"FR_STREAM3_READY";
     println!("[HOST:STREAM3] Transmitting 16-byte ready beacon ('FR_STREAM3_READY')...");
-    stream3_send.write_all(STREAM3_BEACON)
+    stream3_send
+        .write_all(STREAM3_BEACON)
         .await
         .context("Failed to write Stream 3 ready beacon to client")?;
-    stream3_send.flush()
+    stream3_send
+        .flush()
         .await
         .context("Failed to flush Stream 3 ready beacon to client")?;
 
@@ -836,22 +2327,63 @@ async fn handle_host_session(
         .context("Failed to open input stream 4")?;
 
     println!("[HOST:STREAM4] Transmitting 16-byte ready beacon ('FR_STREAM4_READY')...");
-    stream4_send.write_all(STREAM4_BEACON)
+    stream4_send
+        .write_all(STREAM4_BEACON)
         .await
         .context("Failed to write Stream 4 ready beacon to client")?;
-    stream4_send.flush()
+    stream4_send
+        .flush()
         .await
         .context("Failed to flush Stream 4 ready beacon to client")?;
     println!("[HOST:STREAM4] Stream 4 ready beacon sent. Android input channel established.");
 
+    // 5. Stream 5: Dedicated bidirectional file transfer stream
+    println!("[HOST:STREAM5] Opening dedicated Iroh Stream 5 for file transfer...");
+    let (mut stream5_send, stream5_recv) = timeout(IO_TIMEOUT, conn.open_bi())
+        .await
+        .context("Timed out opening file transfer stream 5")?
+        .context("Failed to open file transfer stream 5")?;
+
+    println!("[HOST:STREAM5] Transmitting 16-byte ready beacon ('FR_STREAM5_READY')...");
+    stream5_send
+        .write_all(STREAM5_BEACON)
+        .await
+        .context("Failed to write Stream 5 ready beacon to client")?;
+    stream5_send
+        .flush()
+        .await
+        .context("Failed to flush Stream 5 ready beacon to client")?;
+    println!(
+        "[HOST:STREAM5] Stream 5 ready beacon sent. Android file transfer channel established."
+    );
+
     println!("[HOST:SESSION] Authenticated persistent session active with Client [{client_id}]. Connection remains open indefinitely.");
     println!("[HOST:STREAM3] Dedicated Stream 3 live & ready! Waiting for desktop screen frames from Windows app...");
     println!("[HOST:STREAM4] Dedicated Stream 4 live & ready! Listening for remote input commands from Client...");
+    println!(
+        "[HOST:STREAM5] Dedicated Stream 5 live & ready! Listening for file transfer packets..."
+    );
 
     // Spawn input reader task for Stream 4
     let active_ipc_input_tx_clone = active_ipc_input_tx.clone();
     let input_reader_task = tokio::spawn(async move {
         run_stream4_input_reader(stream4_recv, active_ipc_input_tx_clone, client_id).await;
+    });
+
+    // Setup channel for forwarding file packets from Windows to Android on Stream 5
+    let (s5_tx, s5_rx) = mpsc::channel::<Vec<u8>>(64);
+    {
+        let mut lock = active_stream5_tx.lock().await;
+        *lock = Some(s5_tx);
+    }
+
+    let s5_writer_task = tokio::spawn(async move {
+        run_stream5_writer(stream5_send, s5_rx, client_id).await;
+    });
+
+    let bridge_clone = bridge.clone();
+    let s5_reader_task = tokio::spawn(async move {
+        run_stream5_reader(stream5_recv, bridge_clone, client_id).await;
     });
 
     // Create a bounded channel with capacity 2 (drops lagging frames to keep latency minimal)
@@ -907,17 +2439,27 @@ async fn handle_host_session(
                 println!("[HOST:NET] Remote peer closed connection.");
                 break;
             }
+            _ = tokio::signal::ctrl_c() => {
+                println!("\n[HOST:SHUTDOWN] Ctrl+C received during session, closing gracefully...");
+                break;
+            }
         }
     }
 
-    // Deregister frame_tx
+    // Deregister transmitters
     {
         let mut lock = active_stream_tx.lock().await;
         *lock = None;
     }
+    {
+        let mut lock = active_stream5_tx.lock().await;
+        *lock = None;
+    }
 
-    // Terminate input reader task and finish stream sends
+    // Terminate input and file transfer tasks and finish stream sends
     input_reader_task.abort();
+    s5_writer_task.abort();
+    s5_reader_task.abort();
     let _ = stream4_send.finish();
     let _ = stream3_send.finish();
 
@@ -927,7 +2469,10 @@ async fn handle_host_session(
     println!("------------------------------------------------------------");
     println!("  Screen Sharing Session Summary:                           ");
     println!("  Total Frames Forwarded: {total_frames_forwarded}");
-    println!("  Total Data Transferred: {:.2} MB", total_bytes_forwarded as f64 / 1024.0 / 1024.0);
+    println!(
+        "  Total Data Transferred: {:.2} MB",
+        total_bytes_forwarded as f64 / 1024.0 / 1024.0
+    );
     println!("  Average Measured FPS:   {avg_fps:.1} FPS");
     println!("  Average Bandwidth:      {avg_bandwidth:.1} Kbps");
     println!("------------------------------------------------------------");
@@ -980,7 +2525,10 @@ async fn run_stream4_input_reader(
         full_packet[..FRIN_HEADER_SIZE].copy_from_slice(&header_buf);
 
         if payload_len > 0 {
-            if let Err(e) = stream4_recv.read_exact(&mut full_packet[FRIN_HEADER_SIZE..]).await {
+            if let Err(e) = stream4_recv
+                .read_exact(&mut full_packet[FRIN_HEADER_SIZE..])
+                .await
+            {
                 eprintln!("[HOST:INPUT:WARN] Incomplete input payload: {e}");
                 break;
             }
@@ -1070,15 +2618,128 @@ async fn run_stream4_input_reader(
     );
 }
 
+/// Reads and validates FRFT file transfer packets from Iroh Stream 5 and forwards them to Windows IPC via bounded backpressured bridge
+async fn run_stream5_reader(
+    mut stream5_recv: iroh::endpoint::RecvStream,
+    bridge: Arc<IpcFileBridge>,
+    client_id: EndpointId,
+) {
+    let mut header_buf = [0u8; FRFT_HEADER_SIZE];
+    let mut total_packets_forwarded = 0u64;
+
+    println!("[HOST:STREAM5] File transfer reader task started for client [{client_id}].");
+
+    loop {
+        // 1. Read exactly 27-byte FRFT header
+        if let Err(e) = stream5_recv.read_exact(&mut header_buf).await {
+            println!("[HOST:STREAM5] Client [{client_id}] finished or closed file transfer stream ({e}).");
+            break;
+        }
+
+        // 2. Validate Magic
+        if &header_buf[0..4] != FRFT_MAGIC {
+            eprintln!(
+                "[HOST:STREAM5:WARN] Invalid magic on Stream 5: {:?}, closing Stream 5.",
+                &header_buf[0..4]
+            );
+            break;
+        }
+
+        let payload_len = u32::from_le_bytes(header_buf[13..17].try_into().unwrap()) as usize;
+        if payload_len > MAX_FRFT_DATA_PAYLOAD {
+            eprintln!(
+                "[HOST:STREAM5:WARN] Payload len {payload_len} exceeds max allowed ({MAX_FRFT_DATA_PAYLOAD} bytes), closing Stream 5."
+            );
+            break;
+        }
+
+        // 3. Read payload
+        let mut full_packet = vec![0u8; FRFT_HEADER_SIZE + payload_len];
+        full_packet[..FRFT_HEADER_SIZE].copy_from_slice(&header_buf);
+
+        if payload_len > 0 {
+            if let Err(e) = stream5_recv
+                .read_exact(&mut full_packet[FRFT_HEADER_SIZE..])
+                .await
+            {
+                eprintln!("[HOST:STREAM5:WARN] Incomplete payload on Stream 5: {e}");
+                break;
+            }
+        }
+
+        // 4. Validate packet layout and bounds
+        let parsed = match validate_frft_packet(&full_packet) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("[HOST:STREAM5:WARN] Validation failed: {err}");
+                // Drop malformed packet without dropping existing streams
+                continue;
+            }
+        };
+
+        println!(
+            "[HOST:STREAM5] Validated FRFT {:?} (transfer #{}) from Client",
+            parsed.packet_type, parsed.transfer_id
+        );
+
+        // 5. Forward to Windows IPC via bounded backpressured bridge
+        match bridge.push_from_stream5(full_packet).await {
+            Ok(()) => {
+                total_packets_forwarded += 1;
+            }
+            Err(BridgeError::Timeout(tid)) => {
+                eprintln!(
+                    "[HOST:STREAM5:ERROR] Push to IPC bridge timed out for transfer #{tid}. Transfer terminated."
+                );
+            }
+            Err(BridgeError::Closed) => {
+                eprintln!("[HOST:STREAM5:WARN] IPC bridge closed.");
+                break;
+            }
+        }
+    }
+
+    println!(
+        "[HOST:STREAM5] Stream 5 reader ended for client [{client_id}]. Total packets forwarded: {total_packets_forwarded}"
+    );
+}
+
+/// Forwards FRFT file transfer packets from channel to Iroh Stream 5
+async fn run_stream5_writer(
+    mut stream5_send: iroh::endpoint::SendStream,
+    mut stream5_rx: mpsc::Receiver<Vec<u8>>,
+    client_id: EndpointId,
+) {
+    println!("[HOST:STREAM5] Stream 5 writer task started for client [{client_id}].");
+
+    while let Some(packet) = stream5_rx.recv().await {
+        if let Err(e) = stream5_send.write_all(&packet).await {
+            eprintln!("[HOST:STREAM5:WARN] Error writing packet to Stream 5: {e}");
+            break;
+        }
+        if let Err(e) = stream5_send.flush().await {
+            eprintln!("[HOST:STREAM5:WARN] Error flushing packet to Stream 5: {e}");
+            break;
+        }
+    }
+
+    let _ = stream5_send.finish();
+    println!("[HOST:STREAM5] Stream 5 writer ended for client [{client_id}].");
+}
+
 /// Standalone Client peer process
 async fn run_client(addr_input: &str) -> Result<()> {
     println!("[CLIENT:INIT] Parsing target host address...");
-    let target_addr = parse_endpoint_addr(addr_input)
-        .context("Could not parse target address. Ensure you passed a valid Hex string or JSON from Host.")?;
+    let target_addr = parse_endpoint_addr(addr_input).context(
+        "Could not parse target address. Ensure you passed a valid Hex string or JSON from Host.",
+    )?;
 
     let target_id = target_addr.id;
     println!("[CLIENT:PARSED] Target Endpoint ID: {target_id}");
-    println!("[CLIENT:PARSED] Direct socket addresses available: {}", target_addr.addrs.len());
+    println!(
+        "[CLIENT:PARSED] Direct socket addresses available: {}",
+        target_addr.addrs.len()
+    );
 
     println!("[CLIENT:INIT] Binding local client endpoint...");
     let client_endpoint = Endpoint::builder(presets::N0)
@@ -1090,11 +2751,17 @@ async fn run_client(addr_input: &str) -> Result<()> {
     let client_id: EndpointId = client_endpoint.id();
     println!("[CLIENT:READY] Client Public ID: {client_id}");
 
-    println!("[CLIENT:DIAL] Connecting to target peer {target_id} (Timeout: {}s)...", CONNECT_TIMEOUT.as_secs());
-    let client_conn = timeout(CONNECT_TIMEOUT, client_endpoint.connect(target_addr.clone(), ALPN))
-        .await
-        .context("Connection attempt timed out. Check network reachability and host status.")?
-        .context("Connection to host failed")?;
+    println!(
+        "[CLIENT:DIAL] Connecting to target peer {target_id} (Timeout: {}s)...",
+        CONNECT_TIMEOUT.as_secs()
+    );
+    let client_conn = timeout(
+        CONNECT_TIMEOUT,
+        client_endpoint.connect(target_addr.clone(), ALPN),
+    )
+    .await
+    .context("Connection attempt timed out. Check network reachability and host status.")?
+    .context("Connection to host failed")?;
 
     // Verify mutual cryptographic authentication
     let verified_id = client_conn.remote_id();
@@ -1147,7 +2814,8 @@ async fn run_client(addr_input: &str) -> Result<()> {
     let host_msg = String::from_utf8(host_msg_raw)?;
     println!("[CLIENT:RECV] Received reverse stream probe: \"{host_msg}\"");
 
-    let ack_msg = format!("FreeRemote::ClientAck: Reverse channel confirmed by Client [{client_id}]");
+    let ack_msg =
+        format!("FreeRemote::ClientAck: Reverse channel confirmed by Client [{client_id}]");
     client_send2.write_all(ack_msg.as_bytes()).await?;
     client_send2.finish()?;
     println!("[CLIENT:SEND] Sent reverse ack: \"{ack_msg}\"");
@@ -1156,8 +2824,12 @@ async fn run_client(addr_input: &str) -> Result<()> {
     log_transport_path(&client_conn, "[CLIENT:NET]");
 
     // Stream 3: Screen frame receiver (if screen sharing is active)
-    println!("[CLIENT:STREAM3] Checking for incoming screen stream from host (waiting up to 10s)...");
-    if let Ok(Ok((_s3_send, mut s3_recv))) = timeout(Duration::from_secs(10), client_conn.accept_bi()).await {
+    println!(
+        "[CLIENT:STREAM3] Checking for incoming screen stream from host (waiting up to 10s)..."
+    );
+    if let Ok(Ok((_s3_send, mut s3_recv))) =
+        timeout(Duration::from_secs(10), client_conn.accept_bi()).await
+    {
         println!("[CLIENT:STREAM3] Screen stream accepted! Reading ready beacon...");
         let mut beacon3 = [0u8; 16];
         if s3_recv.read_exact(&mut beacon3).await.is_ok() && &beacon3 == b"FR_STREAM3_READY" {
@@ -1167,27 +2839,50 @@ async fn run_client(addr_input: &str) -> Result<()> {
         let mut header = [0u8; 29];
         let mut frames_rcvd = 0;
         while let Ok(_) = s3_recv.read_exact(&mut header).await {
-            if &header[0..4] != b"FRFR" { break; }
+            if &header[0..4] != b"FRFR" {
+                break;
+            }
             let seq = u64::from_be_bytes(header[4..12].try_into().unwrap());
             let width = u16::from_be_bytes(header[20..22].try_into().unwrap());
             let height = u16::from_be_bytes(header[22..24].try_into().unwrap());
             let payload_len = u32::from_be_bytes(header[25..29].try_into().unwrap()) as usize;
             let mut payload = vec![0u8; payload_len];
-            if s3_recv.read_exact(&mut payload).await.is_err() { break; }
+            if s3_recv.read_exact(&mut payload).await.is_err() {
+                break;
+            }
             frames_rcvd += 1;
-            println!("[CLIENT:FRAME] Received Frame #{seq} ({width}x{height}, {:.1} KB)", payload_len as f64 / 1024.0);
+            println!(
+                "[CLIENT:FRAME] Received Frame #{seq} ({width}x{height}, {:.1} KB)",
+                payload_len as f64 / 1024.0
+            );
         }
         println!("[CLIENT:STREAM3] Screen stream ended. Total frames received: {frames_rcvd}");
     }
 
     // Stream 4: Input stream receiver / probe
     println!("[CLIENT:STREAM4] Checking for incoming input stream from host (waiting up to 5s)...");
-    if let Ok(Ok((mut _s4_send, mut s4_recv))) = timeout(Duration::from_secs(5), client_conn.accept_bi()).await {
+    if let Ok(Ok((mut _s4_send, mut s4_recv))) =
+        timeout(Duration::from_secs(5), client_conn.accept_bi()).await
+    {
         println!("[CLIENT:STREAM4] Input stream accepted! Reading ready beacon...");
         let mut beacon4 = [0u8; 16];
         if let Ok(_) = s4_recv.read_exact(&mut beacon4).await {
             if &beacon4 == STREAM4_BEACON {
                 println!("[CLIENT:STREAM4] Stream 4 ready beacon verified ('FR_STREAM4_READY')!");
+            }
+        }
+    }
+
+    // Stream 5: File transfer stream receiver / probe
+    println!("[CLIENT:STREAM5] Checking for incoming file transfer stream from host (waiting up to 5s)...");
+    if let Ok(Ok((mut _s5_send, mut s5_recv))) =
+        timeout(Duration::from_secs(5), client_conn.accept_bi()).await
+    {
+        println!("[CLIENT:STREAM5] File transfer stream accepted! Reading ready beacon...");
+        let mut beacon5 = [0u8; 16];
+        if let Ok(_) = s5_recv.read_exact(&mut beacon5).await {
+            if &beacon5 == STREAM5_BEACON {
+                println!("[CLIENT:STREAM5] Stream 5 ready beacon verified ('FR_STREAM5_READY')!");
             }
         }
     }
@@ -1208,12 +2903,7 @@ async fn run_client(addr_input: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn build_test_packet(
-        seq: u64,
-        timestamp_ms: u64,
-        event_type: u8,
-        payload: &[u8],
-    ) -> Vec<u8> {
+    fn build_test_packet(seq: u64, timestamp_ms: u64, event_type: u8, payload: &[u8]) -> Vec<u8> {
         let mut buf = Vec::with_capacity(FRIN_HEADER_SIZE + payload.len());
         buf.extend_from_slice(FRIN_MAGIC);
         buf.extend_from_slice(&seq.to_le_bytes());
@@ -1393,7 +3083,13 @@ mod tests {
         let stream_tx_clone = active_stream_tx.clone();
         let ipc_input_tx_clone = active_ipc_input_tx.clone();
         let server_handle = tokio::spawn(async move {
-            run_ipc_server_on("127.0.0.1:0", stream_tx_clone, ipc_input_tx_clone, Some(port_tx)).await;
+            run_ipc_server_on(
+                "127.0.0.1:0",
+                stream_tx_clone,
+                ipc_input_tx_clone,
+                Some(port_tx),
+            )
+            .await;
         });
 
         let port = port_rx.await.expect("Failed to get ephemeral port");
@@ -1410,7 +3106,10 @@ mod tests {
         // Verify active_ipc_input_tx is now populated
         {
             let lock = active_ipc_input_tx.lock().await;
-            assert!(lock.is_some(), "active_ipc_input_tx must be Some after client connects");
+            assert!(
+                lock.is_some(),
+                "active_ipc_input_tx must be Some after client connects"
+            );
         }
 
         // 2. Set up screen frame channel on Host to receive frames from client
@@ -1456,7 +3155,8 @@ mod tests {
         let mut client_header_buf = [0u8; 25];
         client1.read_exact(&mut client_header_buf).await.unwrap();
         assert_eq!(&client_header_buf[0..4], b"FRIN");
-        let payload_len = u32::from_le_bytes(client_header_buf[21..25].try_into().unwrap()) as usize;
+        let payload_len =
+            u32::from_le_bytes(client_header_buf[21..25].try_into().unwrap()) as usize;
         assert_eq!(payload_len, 2);
         let mut client_payload = vec![0u8; payload_len];
         client1.read_exact(&mut client_payload).await.unwrap();
@@ -1469,7 +3169,10 @@ mod tests {
         // Verify active_ipc_input_tx is cleared
         {
             let lock = active_ipc_input_tx.lock().await;
-            assert!(lock.is_none(), "active_ipc_input_tx must be None after client disconnects");
+            assert!(
+                lock.is_none(),
+                "active_ipc_input_tx must be None after client disconnects"
+            );
         }
 
         // 6. Client 2 reconnects
@@ -1480,7 +3183,10 @@ mod tests {
 
         {
             let lock = active_ipc_input_tx.lock().await;
-            assert!(lock.is_some(), "active_ipc_input_tx must be Some after client 2 connects");
+            assert!(
+                lock.is_some(),
+                "active_ipc_input_tx must be Some after client 2 connects"
+            );
         }
 
         // Host sends another FRIN packet to Client 2
@@ -1495,7 +3201,8 @@ mod tests {
         let mut client2_header_buf = [0u8; 25];
         client2.read_exact(&mut client2_header_buf).await.unwrap();
         assert_eq!(&client2_header_buf[0..4], b"FRIN");
-        let payload_len2 = u32::from_le_bytes(client2_header_buf[21..25].try_into().unwrap()) as usize;
+        let payload_len2 =
+            u32::from_le_bytes(client2_header_buf[21..25].try_into().unwrap()) as usize;
         assert_eq!(payload_len2, 2);
         let mut client2_payload = vec![0u8; payload_len2];
         client2.read_exact(&mut client2_payload).await.unwrap();
@@ -1514,7 +3221,13 @@ mod tests {
         let stream_tx_clone = active_stream_tx.clone();
         let ipc_input_tx_clone = active_ipc_input_tx.clone();
         let server_handle = tokio::spawn(async move {
-            run_ipc_server_on("127.0.0.1:0", stream_tx_clone, ipc_input_tx_clone, Some(port_tx)).await;
+            run_ipc_server_on(
+                "127.0.0.1:0",
+                stream_tx_clone,
+                ipc_input_tx_clone,
+                Some(port_tx),
+            )
+            .await;
         });
 
         let ipc_port = port_rx.await.expect("Failed to get ephemeral port");
@@ -1536,6 +3249,8 @@ mod tests {
 
         let session_stream_tx = active_stream_tx.clone();
         let session_ipc_input_tx = active_ipc_input_tx.clone();
+        let session_stream5_tx = Arc::new(Mutex::new(None));
+        let session_bridge = Arc::new(IpcFileBridge::new(session_stream5_tx.clone()));
 
         // Host task
         let host_task = tokio::spawn(async move {
@@ -1548,7 +3263,10 @@ mod tests {
                 client_peer_id,
                 session_stream_tx,
                 session_ipc_input_tx,
-            ).await;
+                session_stream5_tx,
+                session_bridge,
+            )
+            .await;
             host_endpoint.close().await;
             res
         });
@@ -1581,6 +3299,12 @@ mod tests {
             let mut beacon4 = [0u8; 16];
             s4_recv.read_exact(&mut beacon4).await.unwrap();
             assert_eq!(&beacon4, STREAM4_BEACON);
+
+            // Stream 5: File transfer stream
+            let (_s5_send, mut s5_recv) = client_conn.accept_bi().await.unwrap();
+            let mut beacon5 = [0u8; 16];
+            s5_recv.read_exact(&mut beacon5).await.unwrap();
+            assert_eq!(&beacon5, STREAM5_BEACON);
 
             // Connect Mock Windows TCP Client to IPC server
             let mut win_client = tokio::net::TcpStream::connect(&ipc_addr).await.unwrap();
@@ -1655,5 +3379,1319 @@ mod tests {
         assert!(client_res.is_ok());
 
         server_handle.abort();
+    }
+
+    // Milestone 5 Test Helpers
+    fn build_test_frft_packet(transfer_id: u64, packet_type: u8, payload: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(FRFT_HEADER_SIZE + payload.len());
+        buf.extend_from_slice(FRFT_MAGIC);
+        buf.extend_from_slice(&transfer_id.to_le_bytes());
+        buf.push(packet_type);
+        buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes()); // Reserved (must be 0x0000)
+        buf.extend_from_slice(&1000u64.to_le_bytes()); // TimestampMs
+        buf.extend_from_slice(payload);
+        buf
+    }
+
+    fn build_test_offer_payload(
+        file_size: u64,
+        direction: u8,
+        sha256: &[u8; 32],
+        filename: &str,
+    ) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&file_size.to_le_bytes());
+        p.push(direction);
+        p.extend_from_slice(sha256);
+        let name_bytes = filename.as_bytes();
+        p.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        p.extend_from_slice(name_bytes);
+        p
+    }
+
+    fn build_test_data_payload(chunk_index: u32, chunk_offset: u64, data: &[u8]) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&chunk_index.to_le_bytes());
+        p.extend_from_slice(&chunk_offset.to_le_bytes());
+        p.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        p.extend_from_slice(data);
+        p
+    }
+
+    fn build_test_eof_payload(total_chunks: u32, sha256: &[u8; 32]) -> Vec<u8> {
+        let mut p = Vec::with_capacity(36);
+        p.extend_from_slice(&total_chunks.to_le_bytes());
+        p.extend_from_slice(sha256);
+        p
+    }
+
+    #[test]
+    fn test_stream5_ready_beacon_and_protocol_constants() {
+        assert_eq!(STREAM5_BEACON, b"FR_STREAM5_READY");
+        assert_eq!(STREAM5_BEACON.len(), 16);
+        assert_eq!(FRFT_MAGIC, b"FRFT");
+        assert_eq!(FRFT_HEADER_SIZE, 27);
+        assert_eq!(FRFT_CHUNK_METADATA_SIZE, 16);
+        assert_eq!(MAX_FRFT_CHUNK_DATA, 65_536);
+        assert_eq!(MAX_FRFT_DATA_PAYLOAD, 65_552);
+        assert_eq!(MAX_FRFT_PACKET_SIZE, 65_579);
+        assert_eq!(MAX_FILE_SIZE, 2_147_483_648);
+        assert_eq!(MAX_FILE_NAME_BYTES, 255);
+        assert_eq!(IPC_FILE_TRANSFER_PORT, 49154);
+        assert_eq!(IPC_AUTH_MAGIC, b"FRAU");
+        assert_eq!(IPC_AUTH_ACK, b"FRAK");
+        assert_eq!(IPC_AUTH_TIMEOUT, Duration::from_secs(2));
+        assert_eq!(IPC_TOKEN_LEN, 32);
+        assert_eq!(IPC_AUTH_PACKET_LEN, 36);
+    }
+
+    #[test]
+    fn test_constant_time_eq_32() {
+        let a = [42u8; 32];
+        let mut b = [42u8; 32];
+        assert!(constant_time_eq_32(&a, &b));
+
+        // Mismatch at byte 0
+        b[0] = 0;
+        assert!(!constant_time_eq_32(&a, &b));
+        b[0] = 42;
+
+        // Mismatch at middle
+        b[16] = 99;
+        assert!(!constant_time_eq_32(&a, &b));
+        b[16] = 42;
+
+        // Mismatch at end
+        b[31] = 1;
+        assert!(!constant_time_eq_32(&a, &b));
+    }
+
+    #[test]
+    fn test_validate_frft_packets() {
+        let dummy_sha = [0x5A; 32];
+
+        // 1. Valid Offer
+        let offer_payload = build_test_offer_payload(1024, 1, &dummy_sha, "document.pdf");
+        let offer_packet = build_test_frft_packet(101, 1, &offer_payload);
+        let res = validate_frft_packet(&offer_packet);
+        assert!(res.is_ok());
+        let hdr = res.unwrap();
+        assert_eq!(hdr.transfer_id, 101);
+        assert_eq!(hdr.packet_type, FrftPacketType::Offer);
+
+        // 2. Valid Response
+        let resp_packet = build_test_frft_packet(101, 2, &[1]); // Status: Accepted
+        assert!(validate_frft_packet(&resp_packet).is_ok());
+
+        // 3. Valid Data (64 KB chunk)
+        let data_bytes = vec![0xEE; MAX_FRFT_CHUNK_DATA];
+        let data_payload = build_test_data_payload(0, 0, &data_bytes);
+        let data_packet = build_test_frft_packet(101, 3, &data_payload);
+        assert_eq!(data_packet.len(), MAX_FRFT_PACKET_SIZE);
+        assert!(validate_frft_packet(&data_packet).is_ok());
+
+        // 4. Valid Eof (36 bytes: 4 bytes total_chunks + 32 bytes final_sha256)
+        let eof_payload = build_test_eof_payload(1, &dummy_sha);
+        assert_eq!(eof_payload.len(), 36);
+        let eof_packet = build_test_frft_packet(101, 4, &eof_payload);
+        assert_eq!(eof_packet.len(), FRFT_HEADER_SIZE + 36);
+        assert!(validate_frft_packet(&eof_packet).is_ok());
+
+        // Regression test SEC-STAGE2-01: Legacy 44-byte EOF must be rejected
+        let mut legacy_44_eof = vec![0u8; 44];
+        legacy_44_eof[0..4].copy_from_slice(&1u32.to_le_bytes());
+        legacy_44_eof[4..12].copy_from_slice(&1024u64.to_le_bytes());
+        legacy_44_eof[12..44].copy_from_slice(&dummy_sha);
+        let legacy_packet = build_test_frft_packet(101, 4, &legacy_44_eof);
+        let legacy_res = validate_frft_packet(&legacy_packet);
+        assert!(legacy_res.is_err());
+        assert!(legacy_res
+            .unwrap_err()
+            .contains("Invalid Eof payload length"));
+
+        // Reject other invalid EOF lengths
+        assert!(validate_frft_packet(&build_test_frft_packet(101, 4, &vec![0u8; 35])).is_err());
+        assert!(validate_frft_packet(&build_test_frft_packet(101, 4, &vec![0u8; 37])).is_err());
+
+        // 5. Valid Ack
+        let ack_packet = build_test_frft_packet(101, 5, &[1]); // SuccessVerified
+        assert!(validate_frft_packet(&ack_packet).is_ok());
+
+        // 6. Valid Cancel
+        let cancel_packet = build_test_frft_packet(101, 6, &[1]); // UserCancelled
+        assert!(validate_frft_packet(&cancel_packet).is_ok());
+
+        // Invalid: Header too short
+        assert!(validate_frft_packet(&[0u8; 26]).is_err());
+
+        // Invalid: Bad magic
+        let mut bad_magic = offer_packet.clone();
+        bad_magic[0..4].copy_from_slice(b"NOPE");
+        assert!(validate_frft_packet(&bad_magic).is_err());
+
+        // Invalid: Zero Transfer ID
+        let mut zero_tid = offer_packet.clone();
+        zero_tid[4..12].copy_from_slice(&0u64.to_le_bytes());
+        assert!(validate_frft_packet(&zero_tid).is_err());
+
+        // Invalid: Unknown Packet Type (7)
+        let mut bad_type = offer_packet.clone();
+        bad_type[12] = 7;
+        assert!(validate_frft_packet(&bad_type).is_err());
+
+        // Invalid: Non-zero Reserved
+        let mut bad_reserved = offer_packet.clone();
+        bad_reserved[17..19].copy_from_slice(&1u16.to_le_bytes());
+        assert!(validate_frft_packet(&bad_reserved).is_err());
+
+        // Invalid: Payload length mismatch
+        let mut len_mismatch = offer_packet.clone();
+        len_mismatch[13..17].copy_from_slice(&10u32.to_le_bytes());
+        assert!(validate_frft_packet(&len_mismatch).is_err());
+
+        // Invalid: Offer file size > 2GB
+        let huge_offer_payload =
+            build_test_offer_payload(MAX_FILE_SIZE + 1, 1, &dummy_sha, "huge.iso");
+        let huge_offer = build_test_frft_packet(101, 1, &huge_offer_payload);
+        assert!(validate_frft_packet(&huge_offer).is_err());
+
+        // Invalid: Offer direction 3
+        let bad_dir_payload = build_test_offer_payload(1024, 3, &dummy_sha, "test.txt");
+        let bad_dir = build_test_frft_packet(101, 1, &bad_dir_payload);
+        assert!(validate_frft_packet(&bad_dir).is_err());
+
+        // Invalid: Offer empty filename
+        let mut empty_name_payload = Vec::new();
+        empty_name_payload.extend_from_slice(&1024u64.to_le_bytes());
+        empty_name_payload.push(1);
+        empty_name_payload.extend_from_slice(&dummy_sha);
+        empty_name_payload.extend_from_slice(&0u16.to_le_bytes()); // name_len = 0
+        let empty_name_packet = build_test_frft_packet(101, 1, &empty_name_payload);
+        assert!(validate_frft_packet(&empty_name_packet).is_err());
+
+        // Regression test SEC-STAGE2-04: Offer with invalid UTF-8 filename rejected
+        let mut bad_utf8_payload = build_test_offer_payload(1024, 1, &dummy_sha, "valid_name.txt");
+        let p_len = bad_utf8_payload.len();
+        bad_utf8_payload[p_len - 2] = 0xFF;
+        bad_utf8_payload[p_len - 1] = 0xFE;
+        let bad_utf8_packet = build_test_frft_packet(101, 1, &bad_utf8_payload);
+        let utf8_res = validate_frft_packet(&bad_utf8_packet);
+        assert!(utf8_res.is_err());
+        assert!(utf8_res.unwrap_err().contains("Invalid UTF-8 in FileName"));
+
+        // Invalid: Data chunk length 0
+        let zero_chunk_payload = build_test_data_payload(0, 0, &[]);
+        let zero_chunk_packet = build_test_frft_packet(101, 3, &zero_chunk_payload);
+        assert!(validate_frft_packet(&zero_chunk_packet).is_err());
+
+        // Invalid: Data chunk length > 65536
+        let mut oversized_data = vec![0u8; 16 + 65537];
+        oversized_data[12..16].copy_from_slice(&65537u32.to_le_bytes());
+        let mut oversized_packet = vec![0u8; FRFT_HEADER_SIZE + oversized_data.len()];
+        oversized_packet[0..4].copy_from_slice(FRFT_MAGIC);
+        oversized_packet[4..12].copy_from_slice(&1u64.to_le_bytes());
+        oversized_packet[12] = 3; // Data
+        oversized_packet[13..17].copy_from_slice(&(oversized_data.len() as u32).to_le_bytes());
+        oversized_packet[FRFT_HEADER_SIZE..].copy_from_slice(&oversized_data);
+        assert!(validate_frft_packet(&oversized_packet).is_err());
+
+        // Regression test SEC-STAGE2-04: Data chunk range exceeding MAX_FILE_SIZE rejected
+        let chunk_offset = MAX_FILE_SIZE - 500;
+        let chunk_data = vec![0xCC; 1024];
+        let overflow_data_payload = build_test_data_payload(0, chunk_offset, &chunk_data);
+        let overflow_data_packet = build_test_frft_packet(101, 3, &overflow_data_payload);
+        let overflow_res = validate_frft_packet(&overflow_data_packet);
+        assert!(overflow_res.is_err());
+        assert!(overflow_res
+            .unwrap_err()
+            .contains("exceeds maximum file size"));
+
+        // Regression test SEC-STAGE2-04: Data chunk offset integer overflow rejected
+        let int_overflow_payload = build_test_data_payload(0, u64::MAX - 10, &chunk_data);
+        let int_overflow_packet = build_test_frft_packet(101, 3, &int_overflow_payload);
+        assert!(validate_frft_packet(&int_overflow_packet).is_err());
+
+        // Invalid: Response status 0 or 7
+        assert!(validate_frft_packet(&build_test_frft_packet(101, 2, &[0])).is_err());
+        assert!(validate_frft_packet(&build_test_frft_packet(101, 2, &[7])).is_err());
+
+        // Invalid: Ack status 0 or 4
+        assert!(validate_frft_packet(&build_test_frft_packet(101, 5, &[0])).is_err());
+        assert!(validate_frft_packet(&build_test_frft_packet(101, 5, &[4])).is_err());
+
+        // Invalid: Cancel reason 0 or 5
+        assert!(validate_frft_packet(&build_test_frft_packet(101, 6, &[0])).is_err());
+        assert!(validate_frft_packet(&build_test_frft_packet(101, 6, &[5])).is_err());
+    }
+
+    #[test]
+    fn test_token_generation_and_file_lifecycle() {
+        let token_res = generate_secure_token();
+        assert!(
+            token_res.is_ok(),
+            "Token generation should succeed: {:?}",
+            token_res.err()
+        );
+        let token = token_res.unwrap();
+        assert_eq!(token.len(), 32);
+        assert_ne!(token, [0u8; 32], "Token must not be all zeroes");
+
+        let temp_dir = std::env::temp_dir().join(format!("freeremote_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let test_token_path = temp_dir.join("test_file_transfer.token");
+
+        // Test secure creation
+        let res = create_secure_token_file(&test_token_path, &token);
+        assert!(
+            res.is_ok(),
+            "create_secure_token_file should succeed: {:?}",
+            res.err()
+        );
+        assert!(test_token_path.exists());
+
+        // Test safe replacement when already exists as a regular file owned by current user
+        let token2 = generate_secure_token().unwrap();
+        let res2 = create_secure_token_file(&test_token_path, &token2);
+        assert!(
+            res2.is_ok(),
+            "Replacing own token file should succeed: {:?}",
+            res2.err()
+        );
+
+        {
+            let _guard = TokenFileGuard::new(test_token_path.clone());
+            assert!(test_token_path.exists());
+        }
+        // Guard was dropped: file should be cleaned up
+        assert!(
+            !test_token_path.exists(),
+            "Token file must be removed when guard is dropped"
+        );
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_ipc_file_server_auth_success_and_reconnection() {
+        let token = Arc::new(generate_secure_token().unwrap());
+        let active_stream5_tx = Arc::new(Mutex::new(None));
+        let active_ipc_file_tx = Arc::new(Mutex::new(None));
+        let (port_tx, port_rx) = oneshot::channel::<u16>();
+
+        let s5_tx_clone = active_stream5_tx.clone();
+        let ipc_file_clone = active_ipc_file_tx.clone();
+        let token_clone = token.clone();
+        let server_handle = tokio::spawn(async move {
+            run_file_transfer_ipc_server_on(
+                "127.0.0.1:0",
+                token_clone,
+                s5_tx_clone,
+                ipc_file_clone,
+                Some(port_tx),
+            )
+            .await;
+        });
+
+        let port = port_rx.await.expect("Failed to get port");
+        let addr = format!("127.0.0.1:{}", port);
+
+        // 1. Client 1 connects and authenticates
+        let mut client1 = tokio::net::TcpStream::connect(&addr)
+            .await
+            .expect("Connect client 1");
+        let mut handshake1 = Vec::with_capacity(36);
+        handshake1.extend_from_slice(IPC_AUTH_MAGIC);
+        handshake1.extend_from_slice(&token[..]);
+        client1
+            .write_all(&handshake1)
+            .await
+            .expect("Write handshake 1");
+        client1.flush().await.expect("Flush handshake 1");
+
+        let mut ack1 = [0u8; 4];
+        client1.read_exact(&mut ack1).await.expect("Read ack 1");
+        assert_eq!(&ack1, IPC_AUTH_ACK);
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        {
+            let lock = active_ipc_file_tx.lock().await;
+            assert!(
+                lock.is_some(),
+                "active_ipc_file_tx must be Some for client 1"
+            );
+        }
+
+        // 2. Disconnect client 1
+        drop(client1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        {
+            let lock = active_ipc_file_tx.lock().await;
+            assert!(
+                lock.is_none(),
+                "active_ipc_file_tx must be None after client 1 disconnects"
+            );
+        }
+
+        // 3. Client 2 reconnects using the exact same persistent token
+        let mut client2 = tokio::net::TcpStream::connect(&addr)
+            .await
+            .expect("Connect client 2");
+        let mut handshake2 = Vec::with_capacity(36);
+        handshake2.extend_from_slice(IPC_AUTH_MAGIC);
+        handshake2.extend_from_slice(&token[..]);
+        client2
+            .write_all(&handshake2)
+            .await
+            .expect("Write handshake 2");
+        client2.flush().await.expect("Flush handshake 2");
+
+        let mut ack2 = [0u8; 4];
+        client2.read_exact(&mut ack2).await.expect("Read ack 2");
+        assert_eq!(&ack2, IPC_AUTH_ACK);
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        {
+            let lock = active_ipc_file_tx.lock().await;
+            assert!(
+                lock.is_some(),
+                "active_ipc_file_tx must be Some for client 2"
+            );
+        }
+
+        drop(client2);
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_ipc_file_server_auth_failure_bad_token() {
+        let token = Arc::new(generate_secure_token().unwrap());
+        let active_stream5_tx = Arc::new(Mutex::new(None));
+        let active_ipc_file_tx = Arc::new(Mutex::new(None));
+        let (port_tx, port_rx) = oneshot::channel::<u16>();
+
+        let server_handle = tokio::spawn(async move {
+            run_file_transfer_ipc_server_on(
+                "127.0.0.1:0",
+                token,
+                active_stream5_tx,
+                active_ipc_file_tx,
+                Some(port_tx),
+            )
+            .await;
+        });
+
+        let port = port_rx.await.expect("Port");
+        let mut client = tokio::net::TcpStream::connect(format!("127.0.0.1:{}", port))
+            .await
+            .unwrap();
+
+        // Send wrong token
+        let mut bad_handshake = Vec::new();
+        bad_handshake.extend_from_slice(IPC_AUTH_MAGIC);
+        bad_handshake.extend_from_slice(&[0xFFu8; 32]);
+        client.write_all(&bad_handshake).await.unwrap();
+        client.flush().await.unwrap();
+
+        // Server should drop connection without sending FRAK
+        let mut ack = [0u8; 4];
+        let read_res = client.read_exact(&mut ack).await;
+        assert!(
+            read_res.is_err(),
+            "Server must close connection on bad token"
+        );
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_ipc_file_server_auth_bad_magic() {
+        let token = Arc::new(generate_secure_token().unwrap());
+        let active_stream5_tx = Arc::new(Mutex::new(None));
+        let active_ipc_file_tx = Arc::new(Mutex::new(None));
+        let (port_tx, port_rx) = oneshot::channel::<u16>();
+
+        let token_clone = token.clone();
+        let server_handle = tokio::spawn(async move {
+            run_file_transfer_ipc_server_on(
+                "127.0.0.1:0",
+                token_clone,
+                active_stream5_tx,
+                active_ipc_file_tx,
+                Some(port_tx),
+            )
+            .await;
+        });
+
+        let port = port_rx.await.expect("Port");
+        let mut client = tokio::net::TcpStream::connect(format!("127.0.0.1:{}", port))
+            .await
+            .unwrap();
+
+        // Send invalid magic
+        let mut bad_handshake = Vec::new();
+        bad_handshake.extend_from_slice(b"XXXX");
+        bad_handshake.extend_from_slice(&token[..]);
+        client.write_all(&bad_handshake).await.unwrap();
+        client.flush().await.unwrap();
+
+        let mut ack = [0u8; 4];
+        let read_res = client.read_exact(&mut ack).await;
+        assert!(
+            read_res.is_err(),
+            "Server must close connection on bad magic"
+        );
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_ipc_file_server_auth_timeout() {
+        let token = Arc::new(generate_secure_token().unwrap());
+        let active_stream5_tx = Arc::new(Mutex::new(None));
+        let active_ipc_file_tx = Arc::new(Mutex::new(None));
+        let (port_tx, port_rx) = oneshot::channel::<u16>();
+
+        let server_handle = tokio::spawn(async move {
+            run_file_transfer_ipc_server_custom(
+                "127.0.0.1:0",
+                token,
+                active_stream5_tx,
+                active_ipc_file_tx,
+                Some(port_tx),
+                Duration::from_millis(200), // Short 200ms timeout for test
+            )
+            .await;
+        });
+
+        let port = port_rx.await.expect("Port");
+        let mut client = tokio::net::TcpStream::connect(format!("127.0.0.1:{}", port))
+            .await
+            .unwrap();
+
+        // Write only partial bytes (10 bytes) and wait 300ms
+        client.write_all(b"FRAU123456").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let mut ack = [0u8; 4];
+        let read_res = client.read_exact(&mut ack).await;
+        assert!(
+            read_res.is_err(),
+            "Server must disconnect after auth timeout"
+        );
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_ipc_file_server_tcp_fragmentation_framing() {
+        let token = Arc::new(generate_secure_token().unwrap());
+        let active_stream5_tx = Arc::new(Mutex::new(None));
+        let active_ipc_file_tx = Arc::new(Mutex::new(None));
+        let (port_tx, port_rx) = oneshot::channel::<u16>();
+
+        let s5_tx_clone = active_stream5_tx.clone();
+        let ipc_file_clone = active_ipc_file_tx.clone();
+        let token_clone = token.clone();
+        let server_handle = tokio::spawn(async move {
+            run_file_transfer_ipc_server_on(
+                "127.0.0.1:0",
+                token_clone,
+                s5_tx_clone,
+                ipc_file_clone,
+                Some(port_tx),
+            )
+            .await;
+        });
+
+        let port = port_rx.await.expect("Port");
+        let mut client = tokio::net::TcpStream::connect(format!("127.0.0.1:{}", port))
+            .await
+            .unwrap();
+
+        // Authenticate
+        let mut hs = Vec::new();
+        hs.extend_from_slice(IPC_AUTH_MAGIC);
+        hs.extend_from_slice(&token[..]);
+        client.write_all(&hs).await.unwrap();
+        let mut ack = [0u8; 4];
+        client.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, IPC_AUTH_ACK);
+
+        // Register Stream 5 receiver on Host side
+        let (s5_tx, mut s5_rx) = mpsc::channel::<Vec<u8>>(64);
+        {
+            let mut lock = active_stream5_tx.lock().await;
+            *lock = Some(s5_tx);
+        }
+
+        // Build valid Offer packet
+        let dummy_sha = [0x77; 32];
+        let offer_payload = build_test_offer_payload(4096, 1, &dummy_sha, "fragmented_test.bin");
+        let packet = build_test_frft_packet(555, 1, &offer_payload);
+
+        // Write packet in small fragmented chunks with pauses
+        client.write_all(&packet[0..5]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        client.write_all(&packet[5..17]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        client.write_all(&packet[17..27]).await.unwrap(); // Header complete
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        client.write_all(&packet[27..40]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        client.write_all(&packet[40..]).await.unwrap(); // Rest of payload
+        client.flush().await.unwrap();
+
+        // Host receives the complete reassembled and validated packet
+        let received = s5_rx
+            .recv()
+            .await
+            .expect("Host should receive reassembled packet");
+        assert_eq!(received, packet);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_ipc_file_server_bidirectional_forwarding() {
+        let token = Arc::new(generate_secure_token().unwrap());
+        let active_stream5_tx = Arc::new(Mutex::new(None));
+        let active_ipc_file_tx = Arc::new(Mutex::new(None));
+        let (port_tx, port_rx) = oneshot::channel::<u16>();
+
+        let s5_tx_clone = active_stream5_tx.clone();
+        let ipc_file_clone = active_ipc_file_tx.clone();
+        let token_clone = token.clone();
+        let server_handle = tokio::spawn(async move {
+            run_file_transfer_ipc_server_on(
+                "127.0.0.1:0",
+                token_clone,
+                s5_tx_clone,
+                ipc_file_clone,
+                Some(port_tx),
+            )
+            .await;
+        });
+
+        let port = port_rx.await.expect("Port");
+        let mut client = tokio::net::TcpStream::connect(format!("127.0.0.1:{}", port))
+            .await
+            .unwrap();
+
+        // Authenticate
+        let mut hs = Vec::new();
+        hs.extend_from_slice(IPC_AUTH_MAGIC);
+        hs.extend_from_slice(&token[..]);
+        client.write_all(&hs).await.unwrap();
+        let mut ack = [0u8; 4];
+        client.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, IPC_AUTH_ACK);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Register Stream 5 channel on Host side
+        let (s5_tx, mut s5_rx) = mpsc::channel::<Vec<u8>>(64);
+        {
+            let mut lock = active_stream5_tx.lock().await;
+            *lock = Some(s5_tx);
+        }
+
+        // 1. Android -> Windows direction (Host sends to client via active_ipc_file_tx)
+        let cancel_packet = build_test_frft_packet(888, 6, &[1]); // UserCancelled
+        {
+            let lock = active_ipc_file_tx.lock().await;
+            let tx = lock.as_ref().unwrap();
+            tx.send(cancel_packet.clone()).await.unwrap();
+        }
+
+        let mut client_buf = vec![0u8; cancel_packet.len()];
+        client.read_exact(&mut client_buf).await.unwrap();
+        assert_eq!(client_buf, cancel_packet);
+
+        // 2. Windows -> Android direction (Client sends to Host)
+        let resp_packet = build_test_frft_packet(888, 2, &[1]); // Accepted
+        client.write_all(&resp_packet).await.unwrap();
+        client.flush().await.unwrap();
+
+        let host_rcvd = s5_rx.recv().await.unwrap();
+        assert_eq!(host_rcvd, resp_packet);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_ipc_file_server_malformed_packet_rejection() {
+        let token = Arc::new(generate_secure_token().unwrap());
+        let active_stream5_tx = Arc::new(Mutex::new(None));
+        let active_ipc_file_tx = Arc::new(Mutex::new(None));
+        let (port_tx, port_rx) = oneshot::channel::<u16>();
+
+        let s5_tx_clone = active_stream5_tx.clone();
+        let ipc_file_clone = active_ipc_file_tx.clone();
+        let token_clone = token.clone();
+        let server_handle = tokio::spawn(async move {
+            run_file_transfer_ipc_server_on(
+                "127.0.0.1:0",
+                token_clone,
+                s5_tx_clone,
+                ipc_file_clone,
+                Some(port_tx),
+            )
+            .await;
+        });
+
+        let port = port_rx.await.expect("Port");
+        let mut client = tokio::net::TcpStream::connect(format!("127.0.0.1:{}", port))
+            .await
+            .unwrap();
+
+        // Authenticate
+        let mut hs = Vec::new();
+        hs.extend_from_slice(IPC_AUTH_MAGIC);
+        hs.extend_from_slice(&token[..]);
+        client.write_all(&hs).await.unwrap();
+        let mut ack = [0u8; 4];
+        client.read_exact(&mut ack).await.unwrap();
+
+        let (s5_tx, mut s5_rx) = mpsc::channel::<Vec<u8>>(64);
+        {
+            let mut lock = active_stream5_tx.lock().await;
+            *lock = Some(s5_tx);
+        }
+
+        // 1. Send malformed packet (Response with status = 99)
+        let malformed_packet = build_test_frft_packet(999, 2, &[99]);
+        client.write_all(&malformed_packet).await.unwrap();
+        client.flush().await.unwrap();
+
+        // 2. Send valid packet (Response with status = 1)
+        let valid_packet = build_test_frft_packet(999, 2, &[1]);
+        client.write_all(&valid_packet).await.unwrap();
+        client.flush().await.unwrap();
+
+        // Host should drop the malformed packet and receive the valid one
+        let received = s5_rx.recv().await.unwrap();
+        assert_eq!(received, valid_packet);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_end_to_end_iroh_stream3_stream4_stream5_pipeline() {
+        // 1. Setup Screen & Input IPC on port 49152 (dynamic)
+        let active_stream_tx = Arc::new(Mutex::new(None));
+        let active_ipc_input_tx = Arc::new(Mutex::new(None));
+        let (port1_tx, port1_rx) = oneshot::channel::<u16>();
+
+        let stream_tx_clone = active_stream_tx.clone();
+        let ipc_input_tx_clone = active_ipc_input_tx.clone();
+        let server1_handle = tokio::spawn(async move {
+            run_ipc_server_on(
+                "127.0.0.1:0",
+                stream_tx_clone,
+                ipc_input_tx_clone,
+                Some(port1_tx),
+            )
+            .await;
+        });
+        let port1 = port1_rx.await.unwrap();
+        let addr1 = format!("127.0.0.1:{}", port1);
+
+        // 2. Setup File Transfer IPC on port 49154 (dynamic)
+        let token = Arc::new(generate_secure_token().unwrap());
+        let active_stream5_tx = Arc::new(Mutex::new(None));
+        let bridge = Arc::new(IpcFileBridge::new(active_stream5_tx.clone()));
+        let active_ipc_file_tx = Arc::new(Mutex::new(None));
+        let (port2_tx, port2_rx) = oneshot::channel::<u16>();
+
+        let s5_tx_clone = active_stream5_tx.clone();
+        let bridge_clone = bridge.clone();
+        let ipc_file_clone = active_ipc_file_tx.clone();
+        let token_clone = token.clone();
+        let server2_handle = tokio::spawn(async move {
+            run_file_transfer_ipc_server_with_bridge_on(
+                "127.0.0.1:0",
+                token_clone,
+                s5_tx_clone,
+                bridge_clone,
+                ipc_file_clone,
+                Some(port2_tx),
+            )
+            .await;
+        });
+        let port2 = port2_rx.await.unwrap();
+        let addr2 = format!("127.0.0.1:{}", port2);
+
+        // 3. Setup Host and Client Iroh Endpoints
+        let host_endpoint = Endpoint::builder(presets::N0)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let host_addr = host_endpoint.addr();
+
+        let client_endpoint = Endpoint::builder(presets::N0)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+
+        let session_stream_tx = active_stream_tx.clone();
+        let session_ipc_input_tx = active_ipc_input_tx.clone();
+        let session_stream5_tx = active_stream5_tx.clone();
+        let session_bridge = bridge.clone();
+
+        // Host task
+        let host_task = tokio::spawn(async move {
+            let incoming = host_endpoint.accept().await.unwrap();
+            let host_conn = incoming.await.unwrap();
+            let client_peer_id = host_conn.remote_id();
+
+            let res = handle_host_session(
+                &host_conn,
+                client_peer_id,
+                session_stream_tx,
+                session_ipc_input_tx,
+                session_stream5_tx,
+                session_bridge,
+            )
+            .await;
+            host_endpoint.close().await;
+            res
+        });
+
+        // Client task
+        let client_task = tokio::spawn(async move {
+            let client_conn = client_endpoint.connect(host_addr, ALPN).await.unwrap();
+
+            // Stream 1
+            let (mut s1_send, mut s1_recv) = client_conn.open_bi().await.unwrap();
+            s1_send.write_all(b"Hello Host").await.unwrap();
+            s1_send.finish().unwrap();
+            let _ = s1_recv.read_to_end(4096).await.unwrap();
+
+            // Stream 2
+            let (mut s2_send, mut s2_recv) = client_conn.accept_bi().await.unwrap();
+            let _ = s2_recv.read_to_end(4096).await.unwrap();
+            s2_send.write_all(b"Reverse ack").await.unwrap();
+            s2_send.finish().unwrap();
+
+            // Stream 3: Screen frame stream
+            let (_s3_send, mut s3_recv) = client_conn.accept_bi().await.unwrap();
+            let mut beacon3 = [0u8; 16];
+            s3_recv.read_exact(&mut beacon3).await.unwrap();
+            assert_eq!(&beacon3, b"FR_STREAM3_READY");
+
+            // Stream 4: Input stream
+            let (mut s4_send, mut s4_recv) = client_conn.accept_bi().await.unwrap();
+            let mut beacon4 = [0u8; 16];
+            s4_recv.read_exact(&mut beacon4).await.unwrap();
+            assert_eq!(&beacon4, STREAM4_BEACON);
+
+            // Stream 5: File transfer stream
+            let (mut s5_send, mut s5_recv) = client_conn.accept_bi().await.unwrap();
+            let mut beacon5 = [0u8; 16];
+            s5_recv.read_exact(&mut beacon5).await.unwrap();
+            assert_eq!(&beacon5, STREAM5_BEACON);
+
+            // Connect Windows Screen/Input client to port1
+            let mut win_screen_client = tokio::net::TcpStream::connect(&addr1).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            // Connect Windows File Transfer client to port2 and authenticate
+            let mut win_file_client = tokio::net::TcpStream::connect(&addr2).await.unwrap();
+            let mut hs = Vec::new();
+            hs.extend_from_slice(IPC_AUTH_MAGIC);
+            hs.extend_from_slice(&token[..]);
+            win_file_client.write_all(&hs).await.unwrap();
+            let mut ack = [0u8; 4];
+            win_file_client.read_exact(&mut ack).await.unwrap();
+            assert_eq!(&ack, IPC_AUTH_ACK);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            // A. Windows sends file Offer -> Android receives on Stream 5
+            let dummy_sha = [0x33; 32];
+            let offer_payload = build_test_offer_payload(2048, 2, &dummy_sha, "test_file.txt");
+            let offer_packet = build_test_frft_packet(12345, 1, &offer_payload);
+            win_file_client.write_all(&offer_packet).await.unwrap();
+            win_file_client.flush().await.unwrap();
+
+            let mut rcvd_offer_hdr = [0u8; FRFT_HEADER_SIZE];
+            s5_recv.read_exact(&mut rcvd_offer_hdr).await.unwrap();
+            assert_eq!(&rcvd_offer_hdr[0..4], FRFT_MAGIC);
+            let p_len = u32::from_le_bytes(rcvd_offer_hdr[13..17].try_into().unwrap()) as usize;
+            let mut rcvd_offer_payload = vec![0u8; p_len];
+            s5_recv.read_exact(&mut rcvd_offer_payload).await.unwrap();
+            assert_eq!(rcvd_offer_payload, offer_payload);
+
+            // B. Android sends Response on Stream 5 -> Windows receives from port2
+            let resp_packet = build_test_frft_packet(12345, 2, &[1]); // Accepted
+            s5_send.write_all(&resp_packet).await.unwrap();
+            s5_send.flush().await.unwrap();
+
+            let mut win_resp_hdr = [0u8; FRFT_HEADER_SIZE];
+            win_file_client.read_exact(&mut win_resp_hdr).await.unwrap();
+            assert_eq!(&win_resp_hdr[0..4], FRFT_MAGIC);
+            let resp_plen = u32::from_le_bytes(win_resp_hdr[13..17].try_into().unwrap()) as usize;
+            let mut win_resp_payload = vec![0u8; resp_plen];
+            win_file_client
+                .read_exact(&mut win_resp_payload)
+                .await
+                .unwrap();
+            assert_eq!(win_resp_payload, vec![1]);
+
+            // C. Android sends malformed packet on Stream 5 (invalid status 99)
+            let malformed_resp = build_test_frft_packet(12345, 2, &[99]);
+            s5_send.write_all(&malformed_resp).await.unwrap();
+            s5_send.flush().await.unwrap();
+
+            // D. Verify Streams 3 and 4 remain completely unaffected:
+            // Send Screen frame from Windows
+            let mut frame = vec![0u8; 29 + 4];
+            frame[0..4].copy_from_slice(b"FRFR");
+            frame[25..29].copy_from_slice(&4u32.to_be_bytes());
+            frame[29..33].copy_from_slice(b"WXYZ");
+            win_screen_client.write_all(&frame).await.unwrap();
+            win_screen_client.flush().await.unwrap();
+
+            let mut rcvd_fhdr = [0u8; 29];
+            s3_recv.read_exact(&mut rcvd_fhdr).await.unwrap();
+            assert_eq!(&rcvd_fhdr[0..4], b"FRFR");
+            let mut rcvd_fp = vec![0u8; 4];
+            s3_recv.read_exact(&mut rcvd_fp).await.unwrap();
+            assert_eq!(&rcvd_fp, b"WXYZ");
+
+            // Send Remote Input from Android on Stream 4
+            let norm_x: u16 = 1000;
+            let norm_y: u16 = 2000;
+            let mut inp = Vec::new();
+            inp.extend_from_slice(&norm_x.to_le_bytes());
+            inp.extend_from_slice(&norm_y.to_le_bytes());
+            let frin = build_test_packet(10, 1000, 1, &inp);
+            s4_send.write_all(&frin).await.unwrap();
+            s4_send.flush().await.unwrap();
+
+            let mut win_ihdr = [0u8; 25];
+            win_screen_client.read_exact(&mut win_ihdr).await.unwrap();
+            assert_eq!(&win_ihdr[0..4], b"FRIN");
+            let mut win_ip = vec![0u8; 4];
+            win_screen_client.read_exact(&mut win_ip).await.unwrap();
+            assert_eq!(&win_ip, &inp[..]);
+
+            // Clean exit
+            drop(s4_send);
+            drop(s5_send);
+            client_conn.close(0u32.into(), b"Test complete");
+            client_endpoint.close().await;
+        });
+
+        let (host_res, client_res) = tokio::join!(host_task, client_task);
+        assert!(host_res.is_ok());
+        assert!(client_res.is_ok());
+
+        server1_handle.abort();
+        server2_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_ipc_bridge_packets_arriving_before_ipc_connection() {
+        let token = Arc::new(generate_secure_token().unwrap());
+        let active_stream5_tx = Arc::new(Mutex::new(None));
+        let bridge = Arc::new(IpcFileBridge::new(active_stream5_tx.clone()));
+        let active_ipc_file_tx = Arc::new(Mutex::new(None));
+        let (port_tx, port_rx) = oneshot::channel::<u16>();
+
+        let s5_tx_clone = active_stream5_tx.clone();
+        let bridge_clone = bridge.clone();
+        let ipc_file_clone = active_ipc_file_tx.clone();
+        let token_clone = token.clone();
+        let server_handle = tokio::spawn(async move {
+            run_file_transfer_ipc_server_with_bridge_on(
+                "127.0.0.1:0",
+                token_clone,
+                s5_tx_clone,
+                bridge_clone,
+                ipc_file_clone,
+                Some(port_tx),
+            )
+            .await;
+        });
+
+        let port = port_rx.await.expect("Port");
+        let addr = format!("127.0.0.1:{}", port);
+
+        // Client has NOT connected yet
+        assert_eq!(bridge.is_client_connected().await, false);
+
+        // 1. Packets arrive on Stream 5 before Windows IPC client connects
+        let dummy_sha = [0x42; 32];
+        let offer_payload = build_test_offer_payload(1024, 1, &dummy_sha, "pre_connect.pdf");
+        let offer_pkt = build_test_frft_packet(5001, 1, &offer_payload);
+        let data_payload = build_test_data_payload(0, 0, b"Pre-connected packet bytes");
+        let data_pkt = build_test_frft_packet(5001, 3, &data_payload);
+
+        bridge.push_from_stream5(offer_pkt.clone()).await.unwrap();
+        bridge.push_from_stream5(data_pkt.clone()).await.unwrap();
+
+        // Verify packets are preserved in bounded buffer and not dropped!
+        assert_eq!(bridge.len().await, 2);
+        assert_eq!(bridge.active_transfer_id().await, Some(5001));
+
+        // 2. Windows IPC client connects and authenticates
+        let mut client = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let mut hs = Vec::new();
+        hs.extend_from_slice(IPC_AUTH_MAGIC);
+        hs.extend_from_slice(&token[..]);
+        client.write_all(&hs).await.unwrap();
+        let mut ack = [0u8; 4];
+        client.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, IPC_AUTH_ACK);
+
+        // 3. Client receives the buffered packets immediately in exact FIFO order
+        let mut rcvd_offer = vec![0u8; offer_pkt.len()];
+        client.read_exact(&mut rcvd_offer).await.unwrap();
+        assert_eq!(rcvd_offer, offer_pkt);
+
+        let mut rcvd_data = vec![0u8; data_pkt.len()];
+        client.read_exact(&mut rcvd_data).await.unwrap();
+        assert_eq!(rcvd_data, data_pkt);
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(bridge.len().await, 0);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_ipc_bridge_disconnect_during_transfer() {
+        let token = Arc::new(generate_secure_token().unwrap());
+        let active_stream5_tx = Arc::new(Mutex::new(None));
+        let bridge = Arc::new(IpcFileBridge::new(active_stream5_tx.clone()));
+        let active_ipc_file_tx = Arc::new(Mutex::new(None));
+        let (port_tx, port_rx) = oneshot::channel::<u16>();
+
+        let s5_tx_clone = active_stream5_tx.clone();
+        let bridge_clone = bridge.clone();
+        let ipc_file_clone = active_ipc_file_tx.clone();
+        let token_clone = token.clone();
+        let server_handle = tokio::spawn(async move {
+            run_file_transfer_ipc_server_with_bridge_on(
+                "127.0.0.1:0",
+                token_clone,
+                s5_tx_clone,
+                bridge_clone,
+                ipc_file_clone,
+                Some(port_tx),
+            )
+            .await;
+        });
+
+        let port = port_rx.await.expect("Port");
+        let addr = format!("127.0.0.1:{}", port);
+
+        // Connect client
+        let mut client = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let mut hs = Vec::new();
+        hs.extend_from_slice(IPC_AUTH_MAGIC);
+        hs.extend_from_slice(&token[..]);
+        client.write_all(&hs).await.unwrap();
+        let mut ack = [0u8; 4];
+        client.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, IPC_AUTH_ACK);
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(bridge.is_client_connected().await, true);
+
+        // Transfer begins: Offer packet sent and consumed
+        let dummy_sha = [0x55; 32];
+        let offer_payload = build_test_offer_payload(2048, 1, &dummy_sha, "disconnect_test.dat");
+        let offer_pkt = build_test_frft_packet(5002, 1, &offer_payload);
+        bridge.push_from_stream5(offer_pkt.clone()).await.unwrap();
+
+        let mut rcvd_offer = vec![0u8; offer_pkt.len()];
+        client.read_exact(&mut rcvd_offer).await.unwrap();
+        assert_eq!(rcvd_offer, offer_pkt);
+
+        // Client abruptly disconnects during transfer
+        drop(client);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(bridge.is_client_connected().await, false);
+
+        // While client is disconnected, Stream 5 delivers Data chunk 0 and Data chunk 1
+        let chunk0_payload = build_test_data_payload(0, 0, &[0xAA; 64]);
+        let chunk0_pkt = build_test_frft_packet(5002, 3, &chunk0_payload);
+        let chunk1_payload = build_test_data_payload(1, 64, &[0xBB; 64]);
+        let chunk1_pkt = build_test_frft_packet(5002, 3, &chunk1_payload);
+
+        bridge.push_from_stream5(chunk0_pkt.clone()).await.unwrap();
+        bridge.push_from_stream5(chunk1_pkt.clone()).await.unwrap();
+
+        // Packets MUST NOT be dropped: safely held in bridge buffer
+        assert_eq!(bridge.len().await, 2);
+        assert_eq!(bridge.active_transfer_id().await, Some(5002));
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_ipc_bridge_reconnect_and_recovery() {
+        let token = Arc::new(generate_secure_token().unwrap());
+        let active_stream5_tx = Arc::new(Mutex::new(None));
+        let bridge = Arc::new(IpcFileBridge::new(active_stream5_tx.clone()));
+        let active_ipc_file_tx = Arc::new(Mutex::new(None));
+        let (port_tx, port_rx) = oneshot::channel::<u16>();
+
+        let s5_tx_clone = active_stream5_tx.clone();
+        let bridge_clone = bridge.clone();
+        let ipc_file_clone = active_ipc_file_tx.clone();
+        let token_clone = token.clone();
+        let server_handle = tokio::spawn(async move {
+            run_file_transfer_ipc_server_with_bridge_on(
+                "127.0.0.1:0",
+                token_clone,
+                s5_tx_clone,
+                bridge_clone,
+                ipc_file_clone,
+                Some(port_tx),
+            )
+            .await;
+        });
+
+        let port = port_rx.await.expect("Port");
+        let addr = format!("127.0.0.1:{}", port);
+
+        // 1. Initial client connection
+        let mut client1 = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let mut hs1 = Vec::new();
+        hs1.extend_from_slice(IPC_AUTH_MAGIC);
+        hs1.extend_from_slice(&token[..]);
+        client1.write_all(&hs1).await.unwrap();
+        let mut ack1 = [0u8; 4];
+        client1.read_exact(&mut ack1).await.unwrap();
+
+        // Stream 5 sends Offer and Chunk 0
+        let dummy_sha = [0x77; 32];
+        let offer_payload = build_test_offer_payload(128, 1, &dummy_sha, "reconnect_test.bin");
+        let offer_pkt = build_test_frft_packet(5003, 1, &offer_payload);
+        let chunk0_payload = build_test_data_payload(0, 0, &[0x11; 64]);
+        let chunk0_pkt = build_test_frft_packet(5003, 3, &chunk0_payload);
+
+        bridge.push_from_stream5(offer_pkt.clone()).await.unwrap();
+        bridge.push_from_stream5(chunk0_pkt.clone()).await.unwrap();
+
+        let mut rcvd_offer = vec![0u8; offer_pkt.len()];
+        client1.read_exact(&mut rcvd_offer).await.unwrap();
+        assert_eq!(rcvd_offer, offer_pkt);
+
+        let mut rcvd_c0 = vec![0u8; chunk0_pkt.len()];
+        client1.read_exact(&mut rcvd_c0).await.unwrap();
+        assert_eq!(rcvd_c0, chunk0_pkt);
+
+        // 2. Client 1 disconnects
+        drop(client1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // While disconnected, Chunk 1 arrives on Stream 5
+        let chunk1_payload = build_test_data_payload(1, 64, &[0x22; 64]);
+        let chunk1_pkt = build_test_frft_packet(5003, 3, &chunk1_payload);
+        bridge.push_from_stream5(chunk1_pkt.clone()).await.unwrap();
+        assert_eq!(bridge.len().await, 1);
+
+        // 3. Client 2 reconnects using same persistent token
+        let mut client2 = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let mut hs2 = Vec::new();
+        hs2.extend_from_slice(IPC_AUTH_MAGIC);
+        hs2.extend_from_slice(&token[..]);
+        client2.write_all(&hs2).await.unwrap();
+        let mut ack2 = [0u8; 4];
+        client2.read_exact(&mut ack2).await.unwrap();
+        assert_eq!(&ack2, IPC_AUTH_ACK);
+
+        // Client 2 recovers buffered Chunk 1 immediately
+        let mut rcvd_c1 = vec![0u8; chunk1_pkt.len()];
+        client2.read_exact(&mut rcvd_c1).await.unwrap();
+        assert_eq!(rcvd_c1, chunk1_pkt);
+
+        // Transfer completes: Stream 5 sends EOF
+        let eof_payload = build_test_eof_payload(2, &dummy_sha);
+        let eof_pkt = build_test_frft_packet(5003, 4, &eof_payload);
+        bridge.push_from_stream5(eof_pkt.clone()).await.unwrap();
+
+        let mut rcvd_eof = vec![0u8; eof_pkt.len()];
+        client2.read_exact(&mut rcvd_eof).await.unwrap();
+        assert_eq!(rcvd_eof, eof_pkt);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_ipc_bridge_buffer_capacity_and_backpressure() {
+        let active_stream5_tx = Arc::new(Mutex::new(None));
+        // Create bridge with bounded capacity 2
+        let bridge = Arc::new(IpcFileBridge::with_capacity(
+            active_stream5_tx,
+            2,
+            Duration::from_secs(3),
+        ));
+
+        let p1 = build_test_frft_packet(5004, 3, &build_test_data_payload(0, 0, b"Chunk1"));
+        let p2 = build_test_frft_packet(5004, 3, &build_test_data_payload(1, 6, b"Chunk2"));
+        let p3 = build_test_frft_packet(5004, 3, &build_test_data_payload(2, 12, b"Chunk3"));
+
+        // Push packet 1 and 2: fills buffer to capacity (2)
+        bridge.push_from_stream5(p1.clone()).await.unwrap();
+        assert_eq!(bridge.len().await, 1);
+        bridge.push_from_stream5(p2.clone()).await.unwrap();
+        assert_eq!(bridge.len().await, 2);
+
+        // Pushing packet 3 should block due to backpressure until space is available
+        let bridge_clone = bridge.clone();
+        let p3_clone = p3.clone();
+        let push_handle =
+            tokio::spawn(async move { bridge_clone.push_from_stream5(p3_clone).await });
+
+        // Verify that after 50ms, push_handle is still pending and queue length is strictly bounded at 2
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(bridge.len().await, 2);
+        assert_eq!(push_handle.is_finished(), false);
+
+        // Pop 1 packet to relieve backpressure
+        let popped = bridge.pop_for_client().await.unwrap();
+        assert_eq!(popped, p1);
+
+        // Pushing task now unblocks and succeeds
+        let res = push_handle.await.unwrap();
+        assert!(res.is_ok());
+
+        // Queue length remains bounded at 2 (p2 and p3)
+        assert_eq!(bridge.len().await, 2);
+
+        let popped2 = bridge.pop_for_client().await.unwrap();
+        assert_eq!(popped2, p2);
+        let popped3 = bridge.pop_for_client().await.unwrap();
+        assert_eq!(popped3, p3);
+
+        assert_eq!(bridge.len().await, 0);
+    }
+
+    #[tokio::test]
+    async fn test_ipc_bridge_packet_ordering_after_reconnection() {
+        let token = Arc::new(generate_secure_token().unwrap());
+        let active_stream5_tx = Arc::new(Mutex::new(None));
+        let bridge = Arc::new(IpcFileBridge::new(active_stream5_tx.clone()));
+        let active_ipc_file_tx = Arc::new(Mutex::new(None));
+        let (port_tx, port_rx) = oneshot::channel::<u16>();
+
+        let s5_tx_clone = active_stream5_tx.clone();
+        let bridge_clone = bridge.clone();
+        let ipc_file_clone = active_ipc_file_tx.clone();
+        let token_clone = token.clone();
+        let server_handle = tokio::spawn(async move {
+            run_file_transfer_ipc_server_with_bridge_on(
+                "127.0.0.1:0",
+                token_clone,
+                s5_tx_clone,
+                bridge_clone,
+                ipc_file_clone,
+                Some(port_tx),
+            )
+            .await;
+        });
+
+        let port = port_rx.await.expect("Port");
+        let addr = format!("127.0.0.1:{}", port);
+
+        // Client 1 connects
+        let mut client1 = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let mut hs = Vec::new();
+        hs.extend_from_slice(IPC_AUTH_MAGIC);
+        hs.extend_from_slice(&token[..]);
+        client1.write_all(&hs).await.unwrap();
+        let mut ack = [0u8; 4];
+        client1.read_exact(&mut ack).await.unwrap();
+
+        // Build chunks 0..=7
+        let chunks: Vec<Vec<u8>> = (0..8)
+            .map(|i| {
+                let payload =
+                    build_test_data_payload(i, (i * 10) as u64, format!("data_{i}").as_bytes());
+                build_test_frft_packet(5005, 3, &payload)
+            })
+            .collect();
+
+        // Push chunk 0, client 1 reads it
+        bridge.push_from_stream5(chunks[0].clone()).await.unwrap();
+        let mut rcvd0 = vec![0u8; chunks[0].len()];
+        client1.read_exact(&mut rcvd0).await.unwrap();
+        assert_eq!(rcvd0, chunks[0]);
+
+        // Client 1 abruptly disconnects mid-transfer
+        drop(client1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(bridge.is_client_connected().await, false);
+
+        // While disconnected, Stream 5 delivers chunks 1, 2, 3, 4, 5, 6, 7
+        for i in 1..8 {
+            bridge.push_from_stream5(chunks[i].clone()).await.unwrap();
+        }
+        assert_eq!(bridge.len().await, 7);
+
+        // Client 2 reconnects
+        let mut client2 = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let mut hs2 = Vec::new();
+        hs2.extend_from_slice(IPC_AUTH_MAGIC);
+        hs2.extend_from_slice(&token[..]);
+        client2.write_all(&hs2).await.unwrap();
+        let mut ack2 = [0u8; 4];
+        client2.read_exact(&mut ack2).await.unwrap();
+        assert_eq!(&ack2, IPC_AUTH_ACK);
+
+        // Read all remaining chunks 1..=7 and verify STRICT FIFO ordering
+        for i in 1..8 {
+            let mut buf = vec![0u8; chunks[i].len()];
+            client2.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, chunks[i], "Chunk index mismatch for chunk {i}");
+        }
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_ipc_bridge_backpressure_timeout_and_cancel() {
+        let (s5_tx, mut s5_rx) = mpsc::channel::<Vec<u8>>(10);
+        let active_stream5_tx = Arc::new(Mutex::new(Some(s5_tx)));
+        // Bridge with capacity 1 and very short timeout (150ms)
+        let bridge = Arc::new(IpcFileBridge::with_capacity(
+            active_stream5_tx,
+            1,
+            Duration::from_millis(150),
+        ));
+
+        let p1 = build_test_frft_packet(
+            5006,
+            1,
+            &build_test_offer_payload(50, 1, &[0x99; 32], "timeout.bin"),
+        );
+        let p2 = build_test_frft_packet(5006, 3, &build_test_data_payload(0, 0, b"data"));
+
+        // First packet fills capacity
+        bridge.push_from_stream5(p1).await.unwrap();
+        assert_eq!(bridge.len().await, 1);
+
+        // Second packet blocks and times out after 150ms because client never connects/drains
+        let res = bridge.push_from_stream5(p2).await;
+        assert_eq!(res, Err(BridgeError::Timeout(5006)));
+
+        // Stream 5 must receive explicit FRFT_CANCEL with Timeout reason (2)
+        let cancel_pkt = timeout(Duration::from_secs(1), s5_rx.recv())
+            .await
+            .expect("Receive cancel packet")
+            .expect("Channel closed");
+
+        let hdr = validate_frft_packet(&cancel_pkt).expect("Validate cancel packet");
+        assert_eq!(hdr.transfer_id, 5006);
+        assert_eq!(hdr.packet_type, FrftPacketType::Cancel);
+        assert_eq!(cancel_pkt[FRFT_HEADER_SIZE], 2); // 2 = Timeout
+
+        // Bridge buffer must be cleared to prevent memory leaks
+        assert_eq!(bridge.len().await, 0);
     }
 }
