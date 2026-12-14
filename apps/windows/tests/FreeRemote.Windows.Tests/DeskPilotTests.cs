@@ -299,6 +299,70 @@ public static class DeskPilotTests
             listener.Stop();
             try { File.Delete(tokenFile); Directory.Delete(tempRoot, true); } catch { }
         });
+
+        runAsyncTest("DeskPilot Demo: PrepareCleanDemoWorkspace & Full End-to-End Pipeline", async () =>
+        {
+            string wsRoot = Path.Combine(Path.GetTempPath(), $"dp_demo_ws_{Guid.NewGuid():N}");
+            try
+            {
+                string stalePdf = Path.Combine(wsRoot, "DeskPilot_Consolidated_Report_old.pdf");
+                Directory.CreateDirectory(wsRoot);
+                File.WriteAllText(stalePdf, "stale");
+
+                string prepared = DemoWorkspaceManager.PrepareCleanDemoWorkspace(wsRoot);
+                if (File.Exists(stalePdf))
+                    throw new Exception("Reset must clear prior consolidated PDFs cleanly.");
+                if (!File.Exists(Path.Combine(prepared, "Q4_Roadmap.md")) ||
+                    !File.Exists(Path.Combine(prepared, "Budget_Allocation.csv")) ||
+                    !File.Exists(Path.Combine(prepared, "Quarterly_Sales.xlsx")))
+                    throw new Exception("Demo workspace starter files missing.");
+
+                var input = new InputInjectionService();
+                using var journal = new ExecutionJournal(Path.Combine(wsRoot, "demo_journal.db"));
+                using var service = new DeskPilotService(null, input, journal, new[] { prepared });
+
+                // Verify sys.info exposes demoWorkspace
+                var sysPkts = await service.ProcessIncomingAsync(MakeReqHeader(1), JsonSerializer.Serialize(new
+                {
+                    sid = "s-demo", tid = "t-demo", cid = "demo-sys", op = "sys.info", risk = "LOW", args = new { }
+                }));
+                DeskPilotProtocol.TryParsePacket(sysPkts[^1], out _, out string sysJson);
+                if (!sysJson.Contains("demoWorkspace", StringComparison.Ordinal))
+                    throw new Exception($"sys.info missing demoWorkspace: {sysJson}");
+
+                // List, search, read, export PDF, verify
+                var listPkts = await service.ProcessIncomingAsync(MakeReqHeader(2), JsonSerializer.Serialize(new
+                {
+                    sid = "s-demo", tid = "t-demo", cid = "demo-list", op = "fs.list", risk = "LOW", args = new { path = prepared }
+                }));
+                DeskPilotProtocol.TryParsePacket(listPkts[^1], out _, out string listJson);
+                if (!listJson.Contains("Quarterly_Sales.xlsx", StringComparison.Ordinal))
+                    throw new Exception($"fs.list missing starter xlsx: {listJson}");
+
+                string pdfTarget = Path.Combine(prepared, "DeskPilot_Consolidated_Report_demo.pdf");
+                var pdfPkts = await service.ProcessIncomingAsync(MakeReqHeader(3), JsonSerializer.Serialize(new
+                {
+                    sid = "s-demo", tid = "t-demo", cid = "demo-pdf", op = "doc.export_pdf", risk = "MEDIUM",
+                    args = new { path = pdfTarget, title = "Demo Report", content = "Roadmap + Budget + Sales consolidated." }
+                }));
+                DeskPilotProtocol.TryParsePacket(pdfPkts[^1], out _, out string pdfJson);
+                if (!pdfJson.Contains("\"SUCCEEDED\"", StringComparison.Ordinal))
+                    throw new Exception($"Demo PDF export failed: {pdfJson}");
+
+                var verPkts = await service.ProcessIncomingAsync(MakeReqHeader(4), JsonSerializer.Serialize(new
+                {
+                    sid = "s-demo", tid = "t-demo", cid = "demo-verify", op = "fs.verify_file", risk = "LOW",
+                    args = new { path = pdfTarget, minBytes = 150 }
+                }));
+                DeskPilotProtocol.TryParsePacket(verPkts[^1], out _, out string verJson);
+                if (!verJson.Contains("\"verified\":true", StringComparison.Ordinal))
+                    throw new Exception($"Demo PDF independent verification failed: {verJson}");
+            }
+            finally
+            {
+                try { Directory.Delete(wsRoot, true); } catch { }
+            }
+        });
     }
 
     private static DeskPilotProtocol.DpcrHeader MakeReqHeader(

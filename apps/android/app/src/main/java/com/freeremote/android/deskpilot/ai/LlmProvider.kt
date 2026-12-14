@@ -267,29 +267,76 @@ class DeterministicTaskPlanner : LlmProvider {
 
         val drafts = mutableListOf<PlannedStepDraft>()
 
-        // Detect document collection + compare + consolidated PDF report scenario
+        // Detect document / workspace collection + compare + consolidated PDF report scenario
         val wantsPdfOrReport = lower.contains("pdf") || lower.contains("report") ||
             lower.contains("compar") || lower.contains("summar") || lower.contains("document") ||
-            lower.contains("spreadsheet") || lower.contains("sheet")
+            lower.contains("spreadsheet") || lower.contains("sheet") || lower.contains("workspace") ||
+            lower.contains("demo")
 
         if (wantsPdfOrReport) {
+            val useDemoWorkspace = lower.contains("workspace") || lower.contains("demo")
+            val sysIds = mutableListOf<String>()
+            val listIds = mutableListOf<String>()
             val searchIds = mutableListOf<String>()
-            // Parallel discovery across ALL connected endpoints
+
+            // Step 1: Discover capabilities & exact permitted workspace path from endpoints in parallel
+            endpoints.forEachIndexed { idx, ep ->
+                val sysId = "sys_${idx + 1}"
+                sysIds.add(sysId)
+                drafts.add(
+                    PlannedStepDraft(
+                        stepId = sysId,
+                        title = "Inspect environment & demo workspace on ${ep.alias}",
+                        targetEndpointId = ep.endpointId,
+                        targetAlias = ep.alias,
+                        operation = "sys.info",
+                        args = JSONObject(),
+                        dependsOnStepIds = emptyList(),
+                        riskLevel = RiskLevel.LOW,
+                        tierHint = ExecutionTier.TIER1_NATIVE,
+                        expectedOutcome = "Receive ${ep.alias} telemetry and permitted DeskPilot workspace path"
+                    )
+                )
+            }
+
+            // Step 2: List demo workspace directory explicitly if workspace/demo requested
+            if (useDemoWorkspace) {
+                val lid = "list_ws_1"
+                listIds.add(lid)
+                drafts.add(
+                    PlannedStepDraft(
+                        stepId = lid,
+                        title = "List files in DeskPilot demo workspace on ${primary.alias}",
+                        targetEndpointId = primary.endpointId,
+                        targetAlias = primary.alias,
+                        operation = "fs.list",
+                        args = JSONObject().put("path", "__DEMO_WORKSPACE__").put("limit", 25),
+                        dependsOnStepIds = sysIds,
+                        riskLevel = RiskLevel.LOW,
+                        tierHint = ExecutionTier.TIER1_NATIVE,
+                        expectedOutcome = "Directory listing of permitted demo workspace"
+                    )
+                )
+            }
+
+            // Parallel search & document read across ALL connected endpoints
             endpoints.forEachIndexed { idx, ep ->
                 val sid = "search_${idx + 1}"
                 searchIds.add(sid)
+                val deps = if (useDemoWorkspace && ep.endpointId == primary.endpointId) listIds else sysIds
                 drafts.add(
                     PlannedStepDraft(
                         stepId = sid,
-                        title = "Discover documents on ${ep.alias}",
+                        title = "Discover & read documents on ${ep.alias}",
                         targetEndpointId = ep.endpointId,
                         targetAlias = ep.alias,
                         operation = "fs.search",
                         args = JSONObject().apply {
+                            if (useDemoWorkspace) put("root", "__DEMO_WORKSPACE__")
                             put("query", "")
                             put("limit", 5)
                         },
-                        dependsOnStepIds = emptyList(),
+                        dependsOnStepIds = deps,
                         riskLevel = RiskLevel.LOW,
                         tierHint = ExecutionTier.TIER1_NATIVE,
                         expectedOutcome = "Non-empty list of permitted documents on ${ep.alias}"
@@ -297,16 +344,22 @@ class DeterministicTaskPlanner : LlmProvider {
                 )
             }
 
-            // Collect/read discovered documents dynamically in orchestrator + export PDF + verify
+            // Export consolidated PDF inside dedicated demo workspace when targeted
+            val exportPath = if (useDemoWorkspace) {
+                "__DEMO_WORKSPACE__\\DeskPilot_Consolidated_Report_${System.currentTimeMillis() / 1000}.pdf"
+            } else {
+                "DeskPilot_Consolidated_Report_${System.currentTimeMillis() / 1000}.pdf"
+            }
+
             drafts.add(
                 PlannedStepDraft(
                     stepId = "export_pdf",
-                    title = "Generate consolidated PDF on ${primary.alias}",
+                    title = "Export consolidated PDF on ${primary.alias}",
                     targetEndpointId = primary.endpointId,
                     targetAlias = primary.alias,
                     operation = "doc.export_pdf",
                     args = JSONObject().apply {
-                        put("path", "DeskPilot_Consolidated_Report_${System.currentTimeMillis() / 1000}.pdf")
+                        put("path", exportPath)
                         put("title", "DeskPilot Consolidated Report")
                         put("content", "__SYNTHESIZED_FROM_COLLECTED__")
                         put("overwrite", true)
@@ -314,7 +367,7 @@ class DeterministicTaskPlanner : LlmProvider {
                     dependsOnStepIds = searchIds,
                     riskLevel = RiskLevel.MEDIUM,
                     tierHint = ExecutionTier.TIER1_NATIVE,
-                    expectedOutcome = "Consolidated PDF created in permitted folder on ${primary.alias}"
+                    expectedOutcome = "Consolidated PDF created in permitted workspace on ${primary.alias}"
                 )
             )
             drafts.add(

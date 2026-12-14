@@ -108,7 +108,7 @@ fun HomeCommandCentreScreen(
                     onValueChange = { promptText = it },
                     placeholder = {
                         Text(
-                            "e.g. Find the latest project documents on my connected computer, summarize them, create a consolidated report and save it as a PDF.",
+                            "e.g. Inspect the DeskPilot demo workspace, list the available project documents, read the selected files, produce a consolidated summary, export it as a PDF and independently verify the resulting PDF.",
                             fontSize = 12.sp
                         )
                     },
@@ -119,7 +119,7 @@ fun HomeCommandCentreScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     OutlinedButton(
                         onClick = {
-                            promptText = "Find the latest project documents on my connected computer, summarize them, create a consolidated report and save it as a PDF."
+                            promptText = "Inspect the DeskPilot demo workspace, list the available project documents, read the selected files, produce a consolidated summary, export it as a PDF and independently verify the resulting PDF."
                         },
                         modifier = Modifier.weight(1f)
                     ) {

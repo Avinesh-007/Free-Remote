@@ -47,6 +47,8 @@ public partial class MainWindow : Window
 
     private SharingIndicatorWindow? _indicatorWindow;
     private readonly DispatcherTimer _telemetryTimer;
+    private readonly DispatcherTimer _hostStatusTimer;
+    private string _latestConnectionHex = string.Empty;
 
     private ulong? _pendingOfferTransferId;
     private ulong? _activeTransferId;
@@ -65,7 +67,15 @@ public partial class MainWindow : Window
 
         _deskPilotIpcClient.OnLog += Log;
         _deskPilotService.OnLog += Log;
-        _deskPilotService.OnCommandActivity += (op, detail) => Log($"[DESKPILOT] {op}: {detail}");
+        _deskPilotService.OnCommandActivity += (op, detail) =>
+        {
+            Log($"[DESKPILOT] {op}: {detail}");
+            Dispatcher.InvokeAsync(() =>
+            {
+                DeskPilotExecSummaryText.Text =
+                    $"DeskPilot Executions: {_deskPilotService.CommandsExecuted} | Dedup Prevented: {_deskPilotService.DuplicatesPrevented} | Last: {op} ({detail})";
+            });
+        };
         _deskPilotIpcClient.OnConnected += () => Dispatcher.Invoke(() =>
         {
             DeskPilotStatusBadge.Text = "DeskPilot S6: Connected";
@@ -133,6 +143,13 @@ public partial class MainWindow : Window
         };
         _telemetryTimer.Tick += UpdateTelemetry;
 
+        _hostStatusTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(1500)
+        };
+        _hostStatusTimer.Tick += (_, _) => RefreshHostStatusBanner();
+        _hostStatusTimer.Start();
+
         PreviewKeyDown += OnPreviewKeyDown;
         Loaded += OnWindowLoaded;
         Closing += OnWindowClosing;
@@ -150,6 +167,74 @@ public partial class MainWindow : Window
         _ipcClient.StartAutoConnect();
         _fileIpcClient.StartAutoConnect();
         _deskPilotIpcClient.StartAutoConnect();
+        RefreshHostStatusBanner();
+        Log($"[DESKPILOT] Demo Workspace ready at: {_deskPilotService.Tier1.DemoWorkspacePath}");
+    }
+
+    private void RefreshHostStatusBanner()
+    {
+        try
+        {
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string statusPath = Path.Combine(localAppData, "FreeRemote", "host_status.json");
+            if (!File.Exists(statusPath))
+            {
+                HostEndpointIdText.Text = "Host Identity: Start Rust iroh-poc host to publish EndpointId";
+                PairingStatusText.Text = "Pairing: Waiting for Rust core | Connected Android: None";
+                CopyConnectStringButton.IsEnabled = false;
+                return;
+            }
+
+            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(statusPath));
+            var root = doc.RootElement;
+            bool online = root.TryGetProperty("online", out var onEl) && onEl.GetBoolean();
+            string hostId = root.TryGetProperty("hostEndpointId", out var hEl) ? hEl.GetString() ?? "-" : "-";
+            int paired = root.TryGetProperty("pairedPeersCount", out var pEl) ? pEl.GetInt32() : 0;
+            _latestConnectionHex = root.TryGetProperty("connectionStringHex", out var cEl) ? cEl.GetString() ?? string.Empty : string.Empty;
+
+            var activeList = new List<string>();
+            if (root.TryGetProperty("activePeers", out var apEl) && apEl.ValueKind == System.Text.Json.JsonValueKind.Array)
+            {
+                foreach (var item in apEl.EnumerateArray())
+                {
+                    string? s = item.GetString();
+                    if (!string.IsNullOrWhiteSpace(s)) activeList.Add(s);
+                }
+            }
+
+            HostEndpointIdText.Text = online
+                ? $"Host Identity: {hostId} [ONLINE]"
+                : $"Host Identity: {hostId} [OFFLINE]";
+            PairingStatusText.Text = activeList.Count > 0
+                ? $"Paired Devices: {paired} | Connected Android: {string.Join(", ", activeList.ConvertAll(id => id.Length > 14 ? id[..14] + "..." : id))}"
+                : $"Paired Devices: {paired} | Connected Android: Waiting for connection";
+            CopyConnectStringButton.IsEnabled = online && !string.IsNullOrWhiteSpace(_latestConnectionHex);
+        }
+        catch
+        {
+        }
+    }
+
+    private void CopyConnectStringButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (!string.IsNullOrWhiteSpace(_latestConnectionHex))
+        {
+            System.Windows.Clipboard.SetText(_latestConnectionHex);
+            Log("[CONFIG] Copied host connection string (Hex) to clipboard for Android DeskPilot.");
+        }
+    }
+
+    private void ResetDemoWorkspaceButton_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            string ws = DemoWorkspaceManager.PrepareCleanDemoWorkspace(_deskPilotService.Tier1.DemoWorkspacePath);
+            Log($"[DEMO] Reset clean DeskPilot workspace at: {ws} (old consolidated PDFs removed).");
+        }
+        catch (Exception ex)
+        {
+            Log($"[DEMO:ERROR] Failed to reset demo workspace: {ex.Message}");
+        }
     }
 
     private void EnumerateMonitors()

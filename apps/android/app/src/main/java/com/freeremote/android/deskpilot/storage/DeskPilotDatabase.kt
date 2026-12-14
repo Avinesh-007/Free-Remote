@@ -15,7 +15,7 @@ interface DeskPilotStore {
     fun getAllEndpoints(): List<ComputerEndpointRecord>
 
     fun saveTask(task: OrchestrationTask)
-    fun updateTaskStatus(taskId: String, status: TaskStatus, consolidatedOutput: String? = null, verificationSummary: String? = null, errorSummary: String? = null, totalStream6Bytes: Long? = null, llmInferenceBytes: Long? = null, visualFallbackCount: Int? = null)
+    fun updateTaskStatus(taskId: String, status: TaskStatus, consolidatedOutput: String? = null, verificationSummary: String? = null, errorSummary: String? = null, totalStream6Bytes: Long? = null, totalAppPayloadBytes: Long? = null, llmInferenceBytes: Long? = null, visualFallbackCount: Int? = null)
     fun updateStep(taskId: String, step: TaskStepPlan)
     fun getAllTasks(): List<OrchestrationTask>
     fun getTask(taskId: String): OrchestrationTask?
@@ -60,6 +60,7 @@ class InMemoryDeskPilotStore : DeskPilotStore {
         verificationSummary: String?,
         errorSummary: String?,
         totalStream6Bytes: Long?,
+        totalAppPayloadBytes: Long?,
         llmInferenceBytes: Long?,
         visualFallbackCount: Int?
     ) {
@@ -71,6 +72,7 @@ class InMemoryDeskPilotStore : DeskPilotStore {
             verificationSummary = verificationSummary ?: prev.verificationSummary,
             errorSummary = errorSummary ?: prev.errorSummary,
             totalStream6Bytes = totalStream6Bytes ?: prev.totalStream6Bytes,
+            totalAppPayloadBytes = totalAppPayloadBytes ?: prev.totalAppPayloadBytes,
             llmInferenceBytes = llmInferenceBytes ?: prev.llmInferenceBytes,
             visualFallbackCount = visualFallbackCount ?: prev.visualFallbackCount
         )
@@ -137,7 +139,8 @@ class SqliteDeskPilotStore(context: Context) :
                 machine_name TEXT NOT NULL DEFAULT '',
                 os_version TEXT NOT NULL DEFAULT '',
                 capabilities_json TEXT NOT NULL DEFAULT '[]',
-                allowed_roots_json TEXT NOT NULL DEFAULT '[]'
+                allowed_roots_json TEXT NOT NULL DEFAULT '[]',
+                demo_workspace TEXT NOT NULL DEFAULT ''
             )
             """.trimIndent()
         )
@@ -154,6 +157,7 @@ class SqliteDeskPilotStore(context: Context) :
                 consolidated_output TEXT NOT NULL DEFAULT '',
                 verification_summary TEXT NOT NULL DEFAULT '',
                 total_stream6_bytes INTEGER NOT NULL DEFAULT 0,
+                total_app_payload_bytes INTEGER NOT NULL DEFAULT 0,
                 llm_inference_bytes INTEGER NOT NULL DEFAULT 0,
                 visual_fallback_count INTEGER NOT NULL DEFAULT 0,
                 error_summary TEXT
@@ -182,6 +186,7 @@ class SqliteDeskPilotStore(context: Context) :
                 verification_json TEXT NOT NULL DEFAULT '',
                 error_message TEXT,
                 bytes_transmitted INTEGER NOT NULL DEFAULT 0,
+                app_payload_bytes INTEGER NOT NULL DEFAULT 0,
                 duration_ms INTEGER NOT NULL DEFAULT 0,
                 visual_fallback_used INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (task_id, step_id),
@@ -241,7 +246,13 @@ class SqliteDeskPilotStore(context: Context) :
         )
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            runCatching { db.execSQL("ALTER TABLE endpoints ADD COLUMN demo_workspace TEXT NOT NULL DEFAULT ''") }
+            runCatching { db.execSQL("ALTER TABLE tasks ADD COLUMN total_app_payload_bytes INTEGER NOT NULL DEFAULT 0") }
+            runCatching { db.execSQL("ALTER TABLE task_steps ADD COLUMN app_payload_bytes INTEGER NOT NULL DEFAULT 0") }
+        }
+    }
 
     @Synchronized
     override fun upsertEndpoint(endpoint: ComputerEndpointRecord) {
@@ -254,6 +265,7 @@ class SqliteDeskPilotStore(context: Context) :
             put("os_version", endpoint.osVersion)
             put("capabilities_json", endpoint.capabilitiesJson)
             put("allowed_roots_json", endpoint.allowedRootsJson)
+            put("demo_workspace", endpoint.demoWorkspace)
         }
         writableDatabase.insertWithOnConflict("endpoints", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -267,7 +279,7 @@ class SqliteDeskPilotStore(context: Context) :
     override fun getAllEndpoints(): List<ComputerEndpointRecord> {
         val list = mutableListOf<ComputerEndpointRecord>()
         readableDatabase.rawQuery(
-            "SELECT endpoint_id, alias, connection_string, last_seen_ms, machine_name, os_version, capabilities_json, allowed_roots_json FROM endpoints ORDER BY alias ASC",
+            "SELECT endpoint_id, alias, connection_string, last_seen_ms, machine_name, os_version, capabilities_json, allowed_roots_json, demo_workspace FROM endpoints ORDER BY alias ASC",
             null
         ).use { c ->
             while (c.moveToNext()) {
@@ -281,7 +293,8 @@ class SqliteDeskPilotStore(context: Context) :
                         machineName = c.getString(4),
                         osVersion = c.getString(5),
                         capabilitiesJson = c.getString(6),
-                        allowedRootsJson = c.getString(7)
+                        allowedRootsJson = c.getString(7),
+                        demoWorkspace = c.getString(8)
                     )
                 )
             }
@@ -305,6 +318,7 @@ class SqliteDeskPilotStore(context: Context) :
                 put("consolidated_output", task.consolidatedOutput)
                 put("verification_summary", task.verificationSummary)
                 put("total_stream6_bytes", task.totalStream6Bytes)
+                put("total_app_payload_bytes", task.totalAppPayloadBytes)
                 put("llm_inference_bytes", task.llmInferenceBytes)
                 put("visual_fallback_count", task.visualFallbackCount)
                 put("error_summary", task.errorSummary)
@@ -328,6 +342,7 @@ class SqliteDeskPilotStore(context: Context) :
         verificationSummary: String?,
         errorSummary: String?,
         totalStream6Bytes: Long?,
+        totalAppPayloadBytes: Long?,
         llmInferenceBytes: Long?,
         visualFallbackCount: Int?
     ) {
@@ -338,6 +353,7 @@ class SqliteDeskPilotStore(context: Context) :
             if (verificationSummary != null) put("verification_summary", verificationSummary)
             if (errorSummary != null) put("error_summary", errorSummary)
             if (totalStream6Bytes != null) put("total_stream6_bytes", totalStream6Bytes)
+            if (totalAppPayloadBytes != null) put("total_app_payload_bytes", totalAppPayloadBytes)
             if (llmInferenceBytes != null) put("llm_inference_bytes", llmInferenceBytes)
             if (visualFallbackCount != null) put("visual_fallback_count", visualFallbackCount)
         }
@@ -356,6 +372,7 @@ class SqliteDeskPilotStore(context: Context) :
             put("verification_json", step.verificationJson)
             put("error_message", step.errorMessage)
             put("bytes_transmitted", step.bytesTransmitted)
+            put("app_payload_bytes", step.appPayloadBytes)
             put("duration_ms", step.durationMs)
             put("visual_fallback_used", if (step.visualFallbackUsed) 1 else 0)
         }
@@ -372,7 +389,7 @@ class SqliteDeskPilotStore(context: Context) :
     override fun getAllTasks(): List<OrchestrationTask> {
         val list = mutableListOf<OrchestrationTask>()
         readableDatabase.rawQuery(
-            "SELECT task_id, session_id, request_text, planner_source, status, created_at_ms, updated_at_ms, consolidated_output, verification_summary, total_stream6_bytes, llm_inference_bytes, visual_fallback_count, error_summary FROM tasks ORDER BY created_at_ms DESC",
+            "SELECT task_id, session_id, request_text, planner_source, status, created_at_ms, updated_at_ms, consolidated_output, verification_summary, total_stream6_bytes, total_app_payload_bytes, llm_inference_bytes, visual_fallback_count, error_summary FROM tasks ORDER BY created_at_ms DESC",
             null
         ).use { c ->
             while (c.moveToNext()) {
@@ -390,9 +407,10 @@ class SqliteDeskPilotStore(context: Context) :
                         consolidatedOutput = c.getString(7),
                         verificationSummary = c.getString(8),
                         totalStream6Bytes = c.getLong(9),
-                        llmInferenceBytes = c.getLong(10),
-                        visualFallbackCount = c.getInt(11),
-                        errorSummary = if (c.isNull(12)) null else c.getString(12)
+                        totalAppPayloadBytes = c.getLong(10),
+                        llmInferenceBytes = c.getLong(11),
+                        visualFallbackCount = c.getInt(12),
+                        errorSummary = if (c.isNull(13)) null else c.getString(13)
                     )
                 )
             }
@@ -407,7 +425,7 @@ class SqliteDeskPilotStore(context: Context) :
     private fun readSteps(taskId: String): List<TaskStepPlan> {
         val steps = mutableListOf<TaskStepPlan>()
         readableDatabase.rawQuery(
-            "SELECT step_id, title, target_alias, target_endpoint_id, operation, args_json, depends_on_json, risk_level, tier_hint, expected_outcome, command_id, sequence_number, lifecycle_state, result_json, verification_json, error_message, bytes_transmitted, duration_ms, visual_fallback_used FROM task_steps WHERE task_id = ? ORDER BY step_order ASC",
+            "SELECT step_id, title, target_alias, target_endpoint_id, operation, args_json, depends_on_json, risk_level, tier_hint, expected_outcome, command_id, sequence_number, lifecycle_state, result_json, verification_json, error_message, bytes_transmitted, app_payload_bytes, duration_ms, visual_fallback_used FROM task_steps WHERE task_id = ? ORDER BY step_order ASC",
             arrayOf(taskId)
         ).use { c ->
             while (c.moveToNext()) {
@@ -433,8 +451,9 @@ class SqliteDeskPilotStore(context: Context) :
                         verificationJson = c.getString(14),
                         errorMessage = if (c.isNull(15)) null else c.getString(15),
                         bytesTransmitted = c.getLong(16),
-                        durationMs = c.getLong(17),
-                        visualFallbackUsed = c.getInt(18) != 0
+                        appPayloadBytes = c.getLong(17),
+                        durationMs = c.getLong(18),
+                        visualFallbackUsed = c.getInt(19) != 0
                     )
                 )
             }
@@ -601,12 +620,13 @@ class SqliteDeskPilotStore(context: Context) :
         put("verification_json", s.verificationJson)
         put("error_message", s.errorMessage)
         put("bytes_transmitted", s.bytesTransmitted)
+        put("app_payload_bytes", s.appPayloadBytes)
         put("duration_ms", s.durationMs)
         put("visual_fallback_used", if (s.visualFallbackUsed) 1 else 0)
     }
 
     companion object {
         private const val DB_NAME = "deskpilot_orchestration.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
     }
 }

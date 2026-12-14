@@ -64,7 +64,14 @@ public sealed class DeskPilotService : IDisposable
         if (_ipcClient != null)
         {
             _ipcClient.OnPacketReceived += (hdr, json) => _ = HandleIpcPacketAsync(hdr, json);
-            _ipcClient.OnConnected += () => _ = PushCapabilityRegistrationAsync(0);
+            _ipcClient.OnConnected += () =>
+            {
+                lock (_lastSequenceBySession)
+                {
+                    _lastSequenceBySession.Clear();
+                }
+                _ = PushCapabilityRegistrationAsync(0);
+            };
         }
     }
 

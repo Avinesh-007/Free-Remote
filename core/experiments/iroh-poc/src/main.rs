@@ -1421,6 +1421,40 @@ async fn run_host(single_session: bool, strict_pairing: bool) -> Result<()> {
     println!("------------------------------------------------------------");
     println!("[HOST:LISTEN] Waiting for incoming client connection... (Press Ctrl+C to stop)");
 
+    let host_status_path = win_security::get_app_data_dir().join("host_status.json");
+    let active_peers: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let write_host_status = {
+        let host_id_str = host_id.to_string();
+        let hex_clone = hex_addr.clone();
+        let status_path = host_status_path.clone();
+        let peers_path_clone = peers_path.clone();
+        let active_peers_clone = active_peers.clone();
+        move |online: bool| {
+            let active_list = active_peers_clone.clone();
+            let p_path = peers_path_clone.clone();
+            let s_path = status_path.clone();
+            let h_id = host_id_str.clone();
+            let hx = hex_clone.clone();
+            tokio::spawn(async move {
+                let paired_count = pairing::PeerAllowlistStore::load_from_path(&p_path)
+                    .map(|s| s.list().len())
+                    .unwrap_or(0);
+                let active = active_list.lock().await.clone();
+                let payload = serde_json::json!({
+                    "online": online,
+                    "hostEndpointId": h_id,
+                    "connectionStringHex": hx,
+                    "pairedPeersCount": paired_count,
+                    "activePeers": active,
+                    "strictPairing": strict_pairing,
+                    "updatedUnixMs": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
+                });
+                let _ = std::fs::write(&s_path, payload.to_string());
+            });
+        }
+    };
+    write_host_status(true);
+
     let mut ctrl_c = std::pin::pin!(tokio::signal::ctrl_c());
 
     loop {
@@ -1495,11 +1529,25 @@ async fn run_host(single_session: bool, strict_pairing: bool) -> Result<()> {
         println!("============================================================");
         log_transport_path(&host_conn, "[HOST:NET]");
 
+        {
+            let mut ap = active_peers.lock().await;
+            let pid_str = client_peer_id.to_string();
+            if !ap.contains(&pid_str) {
+                ap.push(pid_str);
+            }
+        }
+        write_host_status(true);
+
         let session_stream_tx = active_stream_tx.clone();
         let session_ipc_input_tx = active_ipc_input_tx.clone();
         let session_stream5_tx = active_stream5_tx.clone();
         let session_bridge = bridge.clone();
         let session_dp_bridge = deskpilot_bridge.clone();
+        let active_peers_session = active_peers.clone();
+        let peers_path_session = peers_path.clone();
+        let status_path_session = host_status_path.clone();
+        let host_id_session = host_id.to_string();
+        let hex_session = hex_addr.clone();
 
         if single_session {
             if let Err(e) = handle_host_session_with_stream6(
@@ -1515,6 +1563,11 @@ async fn run_host(single_session: bool, strict_pairing: bool) -> Result<()> {
             {
                 eprintln!("[HOST:ERROR] Session encountered error: {e}");
             }
+            {
+                let mut ap = active_peers_session.lock().await;
+                ap.retain(|p| p != &client_peer_id.to_string());
+            }
+            write_host_status(true);
             println!("[HOST:DONE] Single-session completed. Shutting down.");
             break;
         } else {
@@ -1542,6 +1595,25 @@ async fn run_host(single_session: bool, strict_pairing: bool) -> Result<()> {
                         {
                             eprintln!("[HOST:ERROR] Session [{client_peer_id}] error: {e}");
                         }
+                        {
+                            let mut ap = active_peers_session.lock().await;
+                            ap.retain(|p| p != &client_peer_id.to_string());
+                        }
+                        let active = active_peers_session.lock().await.clone();
+                        let paired_count =
+                            pairing::PeerAllowlistStore::load_from_path(&peers_path_session)
+                                .map(|s| s.list().len())
+                                .unwrap_or(0);
+                        let payload = serde_json::json!({
+                            "online": true,
+                            "hostEndpointId": host_id_session,
+                            "connectionStringHex": hex_session,
+                            "pairedPeersCount": paired_count,
+                            "activePeers": active,
+                            "strictPairing": strict_pairing,
+                            "updatedUnixMs": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
+                        });
+                        let _ = std::fs::write(&status_path_session, payload.to_string());
                     });
                 }
                 Err(_) => {
@@ -1554,6 +1626,19 @@ async fn run_host(single_session: bool, strict_pairing: bool) -> Result<()> {
         }
     }
 
+    let _ = std::fs::write(
+        &host_status_path,
+        serde_json::json!({
+            "online": false,
+            "hostEndpointId": host_id.to_string(),
+            "connectionStringHex": "",
+            "pairedPeersCount": pairing::PeerAllowlistStore::load_from_path(&peers_path).map(|s| s.list().len()).unwrap_or(0),
+            "activePeers": Vec::<String>::new(),
+            "strictPairing": strict_pairing,
+            "updatedUnixMs": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
+        })
+        .to_string(),
+    );
     host_endpoint.close().await;
     Ok(())
 }

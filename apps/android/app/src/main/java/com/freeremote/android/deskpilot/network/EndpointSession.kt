@@ -37,8 +37,13 @@ data class Stream6ExchangeOutcome(
     val packet: Stream6Protocol.DpcrPacket,
     val wireBytesSent: Long,
     val wireBytesReceived: Long,
-    val roundTripMs: Long
-)
+    val roundTripMs: Long,
+    val appPayloadSentBytes: Long = (wireBytesSent - Stream6Protocol.HEADER_SIZE).coerceAtLeast(0L),
+    val appPayloadReceivedBytes: Long = (wireBytesReceived - Stream6Protocol.HEADER_SIZE).coerceAtLeast(0L),
+    val framingBytes: Long = (Stream6Protocol.HEADER_SIZE * 2L)
+) {
+    val totalAppPayloadBytes: Long get() = appPayloadSentBytes + appPayloadReceivedBytes
+}
 
 interface DeskPilotTransport {
     val endpointId: String
@@ -366,10 +371,10 @@ class EndpointSession(
         val deferred = CompletableDeferred<Pair<Stream6Protocol.DpcrPacket, Long>>()
         pendingByCommandId[commandId] = deferred
         val body = JSONObject().put("cid", commandId).put("args", args)
-        val seq = s6Seq.getAndIncrement()
-        val pkt = Stream6Protocol.serializePacket(Stream6Protocol.MsgType.VISUAL_FALLBACK_REQ, seq, 0, body)
         val start = System.currentTimeMillis()
-        return sendRawAndAwaitDeferred(pkt, deferred, commandId, start, 15_000L)
+        return sendRawAndAwaitDeferred(deferred, commandId, start, 15_000L) { seq ->
+            Stream6Protocol.serializePacket(Stream6Protocol.MsgType.VISUAL_FALLBACK_REQ, seq, 0, body)
+        }
     }
 
     override suspend fun reconcile(sessionId: String): Result<Stream6ExchangeOutcome> =
@@ -382,14 +387,16 @@ class EndpointSession(
 
     override suspend fun cancelCommand(commandId: String, reason: String): Result<Boolean> {
         val send = s6Send ?: return Result.failure(IllegalStateException("Stream 6 offline"))
-        val pkt = Stream6Protocol.serializePacket(
-            Stream6Protocol.MsgType.COMMAND_CANCEL,
-            s6Seq.getAndIncrement(),
-            0,
-            JSONObject().put("cid", commandId).put("reason", reason)
-        )
         return runCatching {
-            s6WriteMutex.withLock { send.writeAll(pkt) }
+            s6WriteMutex.withLock {
+                val pkt = Stream6Protocol.serializePacket(
+                    Stream6Protocol.MsgType.COMMAND_CANCEL,
+                    s6Seq.getAndIncrement(),
+                    0,
+                    JSONObject().put("cid", commandId).put("reason", reason)
+                )
+                send.writeAll(pkt)
+            }
             true
         }
     }
@@ -418,42 +425,46 @@ class EndpointSession(
     ): Result<Stream6ExchangeOutcome> {
         val deferred = CompletableDeferred<Pair<Stream6Protocol.DpcrPacket, Long>>()
         pendingByCommandId[commandId] = deferred
-        val seq = s6Seq.getAndIncrement()
-        val body = JSONObject().apply {
-            put("v", Stream6Protocol.PROTOCOL_VERSION)
-            put("sid", sessionId)
-            put("tid", taskId)
-            put("cid", commandId)
-            put("seq", seq)
-            put("op", operation)
-            put("args", args)
-            put("risk", riskLevel.name)
-            put("approvedByUser", approvedByUser)
-            put("timeoutMs", timeoutMs)
-            if (preconditions != null && preconditions.length() > 0) put("pre", preconditions)
+        return sendRawAndAwaitDeferred(deferred, commandId, System.currentTimeMillis(), timeoutMs + 3000L) { seq ->
+            val body = JSONObject().apply {
+                put("v", Stream6Protocol.PROTOCOL_VERSION)
+                put("sid", sessionId)
+                put("tid", taskId)
+                put("cid", commandId)
+                put("seq", seq)
+                put("op", operation)
+                put("args", args)
+                put("risk", riskLevel.name)
+                put("approvedByUser", approvedByUser)
+                put("timeoutMs", timeoutMs)
+                if (preconditions != null && preconditions.length() > 0) put("pre", preconditions)
+            }
+            Stream6Protocol.serializePacket(Stream6Protocol.MsgType.COMMAND_REQUEST, seq, 0, body)
         }
-        val pkt = Stream6Protocol.serializePacket(Stream6Protocol.MsgType.COMMAND_REQUEST, seq, 0, body)
-        return sendRawAndAwaitDeferred(pkt, deferred, commandId, System.currentTimeMillis(), timeoutMs + 3000L)
     }
 
     private suspend fun sendRawAndAwaitDeferred(
-        pkt: ByteArray,
         deferred: CompletableDeferred<Pair<Stream6Protocol.DpcrPacket, Long>>,
         commandId: String,
         startMs: Long,
-        waitTimeoutMs: Long
+        waitTimeoutMs: Long,
+        packetBuilder: (seq: Long) -> ByteArray
     ): Result<Stream6ExchangeOutcome> {
         val send = s6Send ?: run {
             pendingByCommandId.remove(commandId)
             return Result.failure(IllegalStateException("Stream 6 offline"))
         }
         return try {
-            s6WriteMutex.withLock { send.writeAll(pkt) }
+            val sentSize = s6WriteMutex.withLock {
+                val pkt = packetBuilder(s6Seq.getAndIncrement())
+                send.writeAll(pkt)
+                pkt.size.toLong()
+            }
             val (respPkt, rxBytes) = withTimeout(waitTimeoutMs) { deferred.await() }
             Result.success(
                 Stream6ExchangeOutcome(
                     packet = respPkt,
-                    wireBytesSent = pkt.size.toLong(),
+                    wireBytesSent = sentSize,
                     wireBytesReceived = rxBytes,
                     roundTripMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
                 )
@@ -471,16 +482,19 @@ class EndpointSession(
         timeoutMs: Long
     ): Result<Stream6ExchangeOutcome> {
         val send = s6Send ?: return Result.failure(IllegalStateException("Stream 6 offline"))
-        val pkt = Stream6Protocol.serializePacket(reqType, s6Seq.getAndIncrement(), 0, body)
         val ch = pendingTypedQueue.getOrPut(expectedRespType) { Channel(Channel.UNLIMITED) }
         val start = System.currentTimeMillis()
         return try {
-            s6WriteMutex.withLock { send.writeAll(pkt) }
+            val sentSize = s6WriteMutex.withLock {
+                val pkt = Stream6Protocol.serializePacket(reqType, s6Seq.getAndIncrement(), 0, body)
+                send.writeAll(pkt)
+                pkt.size.toLong()
+            }
             val (respPkt, rxBytes) = withTimeout(timeoutMs) { ch.receive() }
             Result.success(
                 Stream6ExchangeOutcome(
                     packet = respPkt,
-                    wireBytesSent = pkt.size.toLong(),
+                    wireBytesSent = sentSize,
                     wireBytesReceived = rxBytes,
                     roundTripMs = (System.currentTimeMillis() - start).coerceAtLeast(1L)
                 )

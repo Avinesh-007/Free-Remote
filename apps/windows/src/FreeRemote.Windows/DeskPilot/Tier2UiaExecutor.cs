@@ -148,11 +148,14 @@ public sealed class Tier2UiaExecutor
             string automationId = args.TryGetProperty("automationId", out var aEl) && aEl.ValueKind == JsonValueKind.String
                 ? aEl.GetString() ?? string.Empty
                 : string.Empty;
+            string windowTitle = args.TryGetProperty("windowTitle", out var wEl) && wEl.ValueKind == JsonValueKind.String
+                ? wEl.GetString() ?? string.Empty
+                : string.Empty;
 
             if (string.IsNullOrWhiteSpace(targetName) && string.IsNullOrWhiteSpace(automationId))
                 return Fail(operation, "INVALID_ARGS", "Either 'name' or 'automationId' must be provided.");
 
-            AutomationElement? element = FindElement(targetName, automationId);
+            AutomationElement? element = FindElement(targetName, automationId, windowTitle);
             if (element == null)
                 return Fail(operation, "ELEMENT_NOT_FOUND", $"No accessible UIA element matched name='{targetName}', automationId='{automationId}'.");
 
@@ -207,8 +210,23 @@ public sealed class Tier2UiaExecutor
         }
     }
 
-    private static AutomationElement? FindElement(string name, string automationId)
+    private static AutomationElement? FindElement(string name, string automationId, string windowTitle = "")
     {
+        AutomationElement scopeRoot = AutomationElement.RootElement;
+        if (!string.IsNullOrWhiteSpace(windowTitle))
+        {
+            var topWindows = AutomationElement.RootElement.FindAll(TreeScope.Children, Condition.TrueCondition);
+            for (int i = 0; i < topWindows.Count; i++)
+            {
+                string? title = topWindows[i].Current.Name;
+                if (!string.IsNullOrEmpty(title) && title.Contains(windowTitle, StringComparison.OrdinalIgnoreCase))
+                {
+                    scopeRoot = topWindows[i];
+                    break;
+                }
+            }
+        }
+
         var conditions = new List<Condition>();
         if (!string.IsNullOrWhiteSpace(name))
             conditions.Add(new PropertyCondition(AutomationElement.NameProperty, name));
@@ -216,7 +234,7 @@ public sealed class Tier2UiaExecutor
             conditions.Add(new PropertyCondition(AutomationElement.AutomationIdProperty, automationId));
 
         Condition cond = conditions.Count == 1 ? conditions[0] : new AndCondition(conditions.ToArray());
-        return AutomationElement.RootElement.FindFirst(TreeScope.Descendants, cond);
+        return scopeRoot.FindFirst(TreeScope.Descendants, cond);
     }
 
     private static IReadOnlyList<UiaNodeSnapshot> CaptureLiveUiaSnapshot()

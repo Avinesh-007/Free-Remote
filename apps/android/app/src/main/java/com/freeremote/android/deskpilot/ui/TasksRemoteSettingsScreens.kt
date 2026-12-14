@@ -128,8 +128,9 @@ fun TaskCentreScreen(
                         )
                     }
                     Text(task.requestText, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = Color.White)
+                    val framingBytes = (task.totalStream6Bytes - task.totalAppPayloadBytes).coerceAtLeast(0L)
                     Text(
-                        "Planner: ${task.plannerSource} • Stream6: ${task.totalStream6Bytes}B • Fallbacks: ${task.visualFallbackCount}",
+                        "Planner: ${task.plannerSource}\nBytes: App=${task.totalAppPayloadBytes}B + 24B-Hdr=${framingBytes}B (Total S6=${task.totalStream6Bytes}B) | Fallbacks: ${task.visualFallbackCount}",
                         fontSize = 11.sp,
                         color = Color(0xFFB0BEC5)
                     )

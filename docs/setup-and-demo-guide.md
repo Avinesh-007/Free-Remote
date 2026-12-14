@@ -52,13 +52,13 @@
 5. Restart the Rust host -> confirm the host `EndpointId` remains identical (loaded from DPAPI `host_identity.dpapi`) and Android reconnects seamlessly without re-pairing.
 
 ### Scenario 2: Autonomous Natural-Language End-to-End PDF Consolidation
-1. Place sample `.md` / `.txt` / `.docx` / `.xlsx` project documents inside Windows `Documents` or `Desktop`.
-2. On Android **Home AI** tab -> tap **Load Demo Prompt** (or type: *"Find the latest project documents on my connected computer, summarize them, create a consolidated report and save it as a PDF."*) -> tap **Plan & Execute**.
+1. On the Windows WPF host window, optionally click **Reset Demo Workspace** (provisions clean `%USERPROFILE%\Documents\DeskPilotDemo` with `Q4_Roadmap.md`, `Budget_Allocation.csv`, `Engineering_Architecture.txt`, and `Quarterly_Sales.xlsx`, clearing any prior `DeskPilot_Consolidated_Report*.pdf`).
+2. On Android **Home AI** tab -> tap **Load Demo Prompt** (*"Inspect the DeskPilot demo workspace, list the available project documents, read the selected files, produce a consolidated summary, export it as a PDF and independently verify the resulting PDF."*) -> tap **Plan & Execute**.
 3. Switch to **Tasks** tab:
-   - Observe the DAG plan persisted to Android SQLite (`fs.search` -> Android collection/synthesis -> `doc.export_pdf` -> `fs.verify_file`).
+   - Observe the DAG plan persisted to Android SQLite (`sys.info` -> `fs.list` -> `fs.search` + Android `doc.read_document` & synthesis -> `doc.export_pdf` -> `fs.verify_file`), plus separated Application Payload bytes vs 24-byte `DPCR` header bytes.
    - Observe the **Risk Gate** pause before writing the PDF (`APPROVAL_REQUIRED`). Tap **Approve Action**.
-   - Windows Tier 1 generates a multi-page valid PDF in `Documents` and `fs.verify_file` independently confirms non-zero size, `%PDF-1.` header, and `%%EOF` trailer.
-   - Inspect total compact Stream 6 bytes measured directly in the Task card.
+   - Windows Tier 1 generates a multi-page valid PDF in `%USERPROFILE%\Documents\DeskPilotDemo` and `fs.verify_file` independently confirms non-zero size, `%PDF-1.` header, and `%%EOF` trailer.
+   - Inspect live counters on the Windows WPF window (*Host Identity, Paired Devices, Connected Android Controller, DeskPilot Executions*).
 
 ### Scenario 3: Hybrid Pause -> Manual Control -> State Refresh & Reconcile -> Resume
 1. Start a multi-step task, tap **Pause (Hybrid)** -> Android switches to **Remote** tab (`Mode: HYBRID`).

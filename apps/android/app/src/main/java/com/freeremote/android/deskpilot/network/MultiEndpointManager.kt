@@ -89,6 +89,7 @@ class MultiEndpointManager(
                 var os = cur.osVersion
                 var caps = cur.capabilitiesJson
                 var roots = cur.allowedRootsJson
+                var demoWs = cur.demoWorkspace
                 var remoteAllowed = cur.remoteInputAllowed
                 var stateVer = cur.desktopStateVersion
                 if (!capJson.isNullOrBlank()) {
@@ -98,6 +99,7 @@ class MultiEndpointManager(
                         os = obj.optString("osVersion", os)
                         caps = obj.optJSONArray("capabilities")?.toString() ?: caps
                         roots = obj.optJSONArray("allowedRoots")?.toString() ?: roots
+                        demoWs = obj.optString("demoWorkspace", demoWs)
                         remoteAllowed = obj.optBoolean("remoteInputAllowed", remoteAllowed)
                         stateVer = obj.optLong("stateVersion", stateVer)
                     }
@@ -111,6 +113,7 @@ class MultiEndpointManager(
                     osVersion = os,
                     capabilitiesJson = caps,
                     allowedRootsJson = roots,
+                    demoWorkspace = demoWs,
                     remoteInputAllowed = remoteAllowed,
                     desktopStateVersion = stateVer
                 )

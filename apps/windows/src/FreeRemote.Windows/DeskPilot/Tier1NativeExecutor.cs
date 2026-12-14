@@ -46,6 +46,7 @@ public sealed class Tier1NativeExecutor
     private bool _allowClipboardWrite;
 
     public IReadOnlyList<string> AllowedRoots => _allowedRoots;
+    public string DemoWorkspacePath { get; }
 
     public bool AllowClipboardWrite
     {
@@ -63,11 +64,23 @@ public sealed class Tier1NativeExecutor
                 .Select(Path.GetFullPath)
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
+            DemoWorkspacePath = _allowedRoots.FirstOrDefault() ?? DemoWorkspaceManager.GetDefaultWorkspacePath();
         }
         else
         {
+            DemoWorkspacePath = DemoWorkspaceManager.GetDefaultWorkspacePath();
+            try
+            {
+                if (!Directory.Exists(DemoWorkspacePath))
+                    DemoWorkspaceManager.PrepareCleanDemoWorkspace(DemoWorkspacePath);
+            }
+            catch
+            {
+            }
+
             var candidates = new[]
             {
+                DemoWorkspacePath,
                 Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
                 Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads")
@@ -441,6 +454,7 @@ public sealed class Tier1NativeExecutor
             processorCount = Environment.ProcessorCount,
             remoteInputAllowed = _inputService.IsRemoteControlAllowed,
             clipboardWriteAllowed = _allowClipboardWrite,
+            demoWorkspace = DemoWorkspacePath,
             allowedRoots = _allowedRoots
         });
     }

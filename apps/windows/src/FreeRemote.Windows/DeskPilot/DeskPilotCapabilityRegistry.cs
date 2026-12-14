@@ -52,6 +52,7 @@ public sealed class DeskPilotCapabilityRegistry
             osVersion = Environment.OSVersion.VersionString,
             stateVersion = tier2.CurrentStateVersion,
             remoteInputAllowed,
+            demoWorkspace = tier1.DemoWorkspacePath,
             allowedRoots = tier1.AllowedRoots,
             capabilities = _capabilities
         };

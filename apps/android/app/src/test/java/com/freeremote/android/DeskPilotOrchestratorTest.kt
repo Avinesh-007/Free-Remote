@@ -99,6 +99,10 @@ class DeskPilotOrchestratorTest {
                     output.put("nodeCount", uiaNodeCount)
                     output.put("stateVersion", 3L)
                 }
+                "sys.info" -> {
+                    output.put("machineName", alias)
+                    output.put("demoWorkspace", "C:\\Users\\Demo\\Documents\\DeskPilotDemo")
+                }
                 else -> {
                     output.put("machineName", alias)
                 }
@@ -342,5 +346,44 @@ class DeskPilotOrchestratorTest {
         assertTrue(bm.stream6MedianBytes < bm.stream3BaselineBytes)
         assertTrue(bm.bandwidthReductionPct > 90.0)
         assertFalse(store.getBenchmarks().isEmpty())
+    }
+
+    @Test
+    fun testDemoWorkspaceWorkflowListReadPdfExportVerifyAndByteSeparation() = runBlocking {
+        val store = InMemoryDeskPilotStore()
+        val ep = ComputerEndpointRecord("ep-A", "Main-PC", "connA", EndpointStatus.ONLINE, latencyMs = 6)
+        val tr = FakeEndpointTransport("ep-A", "Main-PC")
+        val orch = DeskPilotOrchestrator(
+            store = store,
+            llmProvider = DeterministicTaskPlanner(),
+            endpointListProvider = { listOf(ep) },
+            transportLookup = { tr },
+            onLog = {}
+        )
+
+        val task = orch.planAndExecute(
+            "Inspect the DeskPilot demo workspace, list the available project documents, read the selected files, produce a consolidated summary, export it as a PDF and independently verify the resulting PDF."
+        ).getOrThrow()
+
+        val approver = launch {
+            while (orch.tasks.value.firstOrNull { it.taskId == task.taskId }?.status !in
+                listOf(TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED)
+            ) {
+                orch.pendingApproval.value?.let { p -> orch.approvePendingStep(p.commandId, true, "Approved demo export") }
+                delay(15)
+            }
+        }
+        val completed = orch.awaitTaskCompletion(task.taskId)!!
+        approver.cancel()
+
+        assertEquals(TaskStatus.COMPLETED, completed.status)
+        assertTrue(tr.executedOperations.any { it.endsWith("sys.info") })
+        assertTrue(tr.executedOperations.any { it.endsWith("fs.list") })
+        assertTrue(tr.executedOperations.any { it.endsWith("fs.search") })
+        assertTrue(tr.executedOperations.any { it.endsWith("doc.read_document") })
+        assertTrue(tr.executedOperations.any { it.endsWith("doc.export_pdf") })
+        assertTrue(tr.executedOperations.any { it.endsWith("fs.verify_file") })
+        assertTrue(completed.totalAppPayloadBytes > 0)
+        assertTrue(completed.totalStream6Bytes > completed.totalAppPayloadBytes)
     }
 }

@@ -78,6 +78,7 @@ class DeskPilotOrchestrator(
     private val approvalGates = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
     private val runningJobs = ConcurrentHashMap<String, Job>()
     private val stateVersionCache = ConcurrentHashMap<String, Long>()
+    private val demoWorkspaceCache = ConcurrentHashMap<String, String>()
 
     init {
         reconstructStateOnStartup()
@@ -344,6 +345,7 @@ class DeskPilotOrchestrator(
 
             val collectedDocs = ConcurrentHashMap<String, String>()
             var totalBytes = store.getTask(taskId)?.totalStream6Bytes ?: 0L
+            var totalAppBytes = store.getTask(taskId)?.totalAppPayloadBytes ?: 0L
             var visualFallbacks = store.getTask(taskId)?.visualFallbackCount ?: 0
 
             while (true) {
@@ -364,7 +366,14 @@ class DeskPilotOrchestrator(
                     }
                     val finalStatus = if (hasReconcile) TaskStatus.RECONCILIATION_REQUIRED else TaskStatus.FAILED
                     val summary = failedSteps.joinToString("; ") { "${it.stepId}: ${it.errorMessage ?: it.lifecycleState}" }
-                    store.updateTaskStatus(taskId, finalStatus, errorSummary = summary, totalStream6Bytes = totalBytes, visualFallbackCount = visualFallbacks)
+                    store.updateTaskStatus(
+                        taskId,
+                        finalStatus,
+                        errorSummary = summary,
+                        totalStream6Bytes = totalBytes,
+                        totalAppPayloadBytes = totalAppBytes,
+                        visualFallbackCount = visualFallbacks
+                    )
                     refreshTasksState()
                     return
                 }
@@ -380,9 +389,15 @@ class DeskPilotOrchestrator(
                         consolidatedOutput = consolidated,
                         verificationSummary = verifications.ifBlank { "All ${task.steps.size} steps returned verified receipts." },
                         totalStream6Bytes = totalBytes,
+                        totalAppPayloadBytes = totalAppBytes,
                         visualFallbackCount = visualFallbacks
                     )
-                    recordHistory(taskId, "-", "COMPLETE", "Task completed (${totalBytes}B Stream 6 total).")
+                    recordHistory(
+                        taskId,
+                        "-",
+                        "COMPLETE",
+                        "Task completed (${totalAppBytes}B app payload / ${totalBytes}B Stream 6 wire)."
+                    )
                     refreshTasksState()
                     return
                 }
@@ -405,14 +420,16 @@ class DeskPilotOrchestrator(
                     }.awaitAll()
                 }
 
-                waveOutcomes.forEach { (bytesAdded, usedFallback) ->
+                waveOutcomes.forEach { (bytesAdded, appBytesAdded, usedFallback) ->
                     totalBytes += bytesAdded
+                    totalAppBytes += appBytesAdded
                     if (usedFallback) visualFallbacks++
                 }
                 store.updateTaskStatus(
                     taskId,
                     TaskStatus.RUNNING,
                     totalStream6Bytes = totalBytes,
+                    totalAppPayloadBytes = totalAppBytes,
                     visualFallbackCount = visualFallbacks
                 )
                 refreshTasksState()
@@ -431,9 +448,10 @@ class DeskPilotOrchestrator(
         task: OrchestrationTask,
         rawStep: TaskStepPlan,
         collectedDocs: ConcurrentHashMap<String, String>
-    ): Pair<Long, Boolean> {
+    ): Triple<Long, Long, Boolean> {
         var step = rawStep
         var stepBytes = 0L
+        var stepAppBytes = 0L
         var usedFallback = false
 
         // Resolve dynamic placeholder arguments cleanly on Android AI
@@ -458,21 +476,36 @@ class DeskPilotOrchestrator(
             resolvedArgs.put("content", synthesized)
         }
 
-        // Resolve "__FROM_STEP__:<stepId>:<field>" references
-        resolvedArgs.keys().forEach { key ->
-            val v = resolvedArgs.optString(key, "")
-            if (v.startsWith("__FROM_STEP__:")) {
-                val parts = v.split(":")
-                if (parts.size == 3) {
-                    val refStep = store.getTask(task.taskId)?.steps?.firstOrNull { it.stepId == parts[1] }
-                    val refJson = runCatching { JSONObject(refStep?.resultJson ?: "{}") }.getOrNull()
-                    val resolvedVal = refJson?.optJSONObject("output")?.optString(parts[2], "") ?: ""
-                    if (resolvedVal.isNotBlank()) {
-                        resolvedArgs.put(key, resolvedVal)
+                // Resolve "__DEMO_WORKSPACE__" dynamically from endpoint info/capability registration
+                resolvedArgs.keys().forEach { key ->
+                    val rawVal = resolvedArgs.optString(key, "")
+                    if (rawVal.contains("__DEMO_WORKSPACE__")) {
+                        val ws = demoWorkspaceCache[step.targetEndpointId]
+                            ?: endpointListProvider().firstOrNull { it.endpointId == step.targetEndpointId }?.demoWorkspace
+                            ?: ""
+                        if (ws.isNotBlank()) {
+                            resolvedArgs.put(key, rawVal.replace("__DEMO_WORKSPACE__", ws))
+                        } else if (key == "root" || key == "path") {
+                            resolvedArgs.remove(key)
+                        }
                     }
                 }
-            }
-        }
+
+                // Resolve "__FROM_STEP__:<stepId>:<field>" references
+                resolvedArgs.keys().forEach { key ->
+                    val v = resolvedArgs.optString(key, "")
+                    if (v.startsWith("__FROM_STEP__:")) {
+                        val parts = v.split(":")
+                        if (parts.size == 3) {
+                            val refStep = store.getTask(task.taskId)?.steps?.firstOrNull { it.stepId == parts[1] }
+                            val refJson = runCatching { JSONObject(refStep?.resultJson ?: "{}") }.getOrNull()
+                            val resolvedVal = refJson?.optJSONObject("output")?.optString(parts[2], "") ?: ""
+                            if (resolvedVal.isNotBlank()) {
+                                resolvedArgs.put(key, resolvedVal)
+                            }
+                        }
+                    }
+                }
 
         // Risk Gate check
         val needsApproval = step.riskLevel == RiskLevel.HIGH ||
@@ -501,7 +534,7 @@ class DeskPilotOrchestrator(
                     task.taskId,
                     step.copy(lifecycleState = CommandLifecycleState.CANCELLED, errorMessage = "Denied by human risk gate")
                 )
-                return 0L to false
+                return Triple(0L, 0L, false)
             }
             step = step.copy(lifecycleState = CommandLifecycleState.APPROVED)
             store.updateStep(task.taskId, step)
@@ -526,7 +559,7 @@ class DeskPilotOrchestrator(
                 task.taskId,
                 step.copy(lifecycleState = CommandLifecycleState.FAILED, errorMessage = "Endpoint '${step.targetAlias}' offline or Stream 6 unavailable")
             )
-            return 0L to false
+            return Triple(0L, 0L, false)
         }
 
         // Semantic state precondition check for UIA mutations
@@ -562,15 +595,20 @@ class DeskPilotOrchestrator(
                     durationMs = System.currentTimeMillis() - startMs
                 )
             )
-            return 0L to false
+            return Triple(0L, 0L, false)
         }
 
         val outcome = execOutcome.getOrThrow()
         stepBytes += outcome.wireBytesSent + outcome.wireBytesReceived
+        stepAppBytes += outcome.totalAppPayloadBytes
         val respJson = outcome.packet.json
         val respStatus = respJson.optString("status", "FAILED")
         val sv = respJson.optLong("stateVersion", 0L)
         if (sv > 0L) stateVersionCache[transport.endpointId] = sv
+        if (step.operation == "sys.info") {
+            val wsPath = respJson.optJSONObject("output")?.optString("demoWorkspace", "") ?: ""
+            if (wsPath.isNotBlank()) demoWorkspaceCache[transport.endpointId] = wsPath
+        }
 
         if (respStatus == "RECONCILIATION_REQUIRED") {
             store.updateStep(
@@ -580,10 +618,11 @@ class DeskPilotOrchestrator(
                     resultJson = outcome.packet.jsonPayload,
                     errorMessage = respJson.optString("errorMessage", "Endpoint requested reconciliation"),
                     bytesTransmitted = stepBytes,
+                    appPayloadBytes = stepAppBytes,
                     durationMs = outcome.roundTripMs
                 )
             )
-            return stepBytes to false
+            return Triple(stepBytes, stepAppBytes, false)
         }
 
         if (respStatus != "SUCCEEDED") {
@@ -595,6 +634,7 @@ class DeskPilotOrchestrator(
                 ).getOrNull()
                 if (visOutcome != null) {
                     stepBytes += visOutcome.wireBytesSent + visOutcome.wireBytesReceived
+                    stepAppBytes += visOutcome.totalAppPayloadBytes
                     usedFallback = true
                     val b64 = visOutcome.packet.json.optJSONObject("data")?.optString("imageBase64", "")
                     if (!b64.isNullOrBlank()) _lastVisualFallbackBase64.value = b64
@@ -607,17 +647,18 @@ class DeskPilotOrchestrator(
                     resultJson = outcome.packet.jsonPayload,
                     errorMessage = respJson.optString("errorMessage", "Remote execution failed"),
                     bytesTransmitted = stepBytes,
+                    appPayloadBytes = stepAppBytes,
                     durationMs = outcome.roundTripMs,
                     visualFallbackUsed = usedFallback
                 )
             )
-            return stepBytes to usedFallback
+            return Triple(stepBytes, stepAppBytes, usedFallback)
         }
 
-        // If this was fs.search, automatically collect content of top 2 matching documents via doc.read_document
+        // If this was fs.search, automatically collect content of top 3 matching documents via doc.read_document
         if (step.operation == "fs.search") {
             val matches = respJson.optJSONObject("output")?.optJSONArray("matches") ?: JSONArray()
-            val collectCount = minOf(2, matches.length())
+            val collectCount = minOf(3, matches.length())
             for (i in 0 until collectCount) {
                 val item = matches.getJSONObject(i)
                 val path = item.optString("path", "")
@@ -635,6 +676,7 @@ class DeskPilotOrchestrator(
                     ).getOrNull()
                     if (readRes != null) {
                         stepBytes += readRes.wireBytesSent + readRes.wireBytesReceived
+                        stepAppBytes += readRes.totalAppPayloadBytes
                         val docContent = readRes.packet.json.optJSONObject("output")?.optString("content", "")
                         if (!docContent.isNullOrBlank()) {
                             collectedDocs["${step.targetAlias} :: $name"] = docContent
@@ -654,6 +696,7 @@ class DeskPilotOrchestrator(
                 ).getOrNull()
                 if (visOutcome != null) {
                     stepBytes += visOutcome.wireBytesSent + visOutcome.wireBytesReceived
+                    stepAppBytes += visOutcome.totalAppPayloadBytes
                     usedFallback = true
                     val b64 = visOutcome.packet.json.optJSONObject("data")?.optString("imageBase64", "")
                     if (!b64.isNullOrBlank()) _lastVisualFallbackBase64.value = b64
@@ -668,11 +711,12 @@ class DeskPilotOrchestrator(
                 lifecycleState = CommandLifecycleState.SUCCEEDED,
                 resultJson = outcome.packet.jsonPayload,
                 bytesTransmitted = stepBytes,
+                appPayloadBytes = stepAppBytes,
                 durationMs = outcome.roundTripMs,
                 visualFallbackUsed = usedFallback
             )
         )
-        return stepBytes to usedFallback
+        return Triple(stepBytes, stepAppBytes, usedFallback)
     }
 
     private fun buildFinalTaskReport(

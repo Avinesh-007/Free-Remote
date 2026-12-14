@@ -172,6 +172,10 @@ struct DeskPilotQueueState {
 
 impl IpcDeskPilotBridge {
     pub fn new() -> Arc<Self> {
+        let seed = crate::generate_secure_token()
+            .ok()
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) | 1)
+            .unwrap_or(1);
         Arc::new(Self {
             state: Mutex::new(DeskPilotQueueState {
                 queue: VecDeque::with_capacity(64),
@@ -181,7 +185,7 @@ impl IpcDeskPilotBridge {
             space_notify: Notify::new(),
             data_notify: Notify::new(),
             outbound_peers: Mutex::new(HashMap::new()),
-            next_session_tag: std::sync::atomic::AtomicU32::new(1),
+            next_session_tag: std::sync::atomic::AtomicU32::new(seed),
         })
     }
 
@@ -340,10 +344,21 @@ pub async fn run_stream6_peer_reader(
         }
 
         // Tag with host-assigned session_tag so responses return cleanly to this peer session
+        let extracted_cid =
+            serde_json::from_slice::<serde_json::Value>(&packet[DPCR_HEADER_SIZE..])
+                .ok()
+                .and_then(|v| {
+                    v.get("cid")
+                        .or_else(|| v.get("commandId"))
+                        .and_then(|s| s.as_str())
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_default();
         let _ = rewrite_dpcr_session_tag(&mut packet, session_tag);
         if let Err(e) = bridge.enqueue_from_peer(packet).await {
             eprintln!("[HOST:STREAM6:WARN] Failed delivering DPCR command to Windows IPC: {e}");
             let err_json = serde_json::json!({
+                "cid": extracted_cid,
                 "status": "FAILED",
                 "code": "WINDOWS_ENDPOINT_UNAVAILABLE",
                 "message": "Windows DeskPilot execution service is not connected over local IPC"

@@ -30,6 +30,15 @@ jobs:
       - name: Run Rust unit & E2E tests
         run: cargo test --manifest-path core/experiments/iroh-poc/Cargo.toml -- --nocapture
 
+      - name: Build Rust Release host binary
+        run: cargo build --release --manifest-path core/experiments/iroh-poc/Cargo.toml
+
+      - name: Upload Rust Release host artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deskpilot-rust-host-windows
+          path: target-ci/release/iroh-poc.exe
+
   windows-dotnet:
     name: Windows App & DeskPilot C# Tests (.NET 10)
     runs-on: windows-latest
@@ -50,6 +59,12 @@ jobs:
           dotnet build apps/windows/tests/FreeRemote.Windows.Tests/FreeRemote.Windows.Tests.csproj
           dotnet run --no-build --project apps/windows/tests/FreeRemote.Windows.Tests/FreeRemote.Windows.Tests.csproj
 
+      - name: Upload Windows Release app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deskpilot-windows-release
+          path: apps/windows/src/FreeRemote.Windows/bin/Release/net10.0-windows10.0.19041.0/
+
   android:
     name: Android Build & Unit Tests
     runs-on: ubuntu-latest
@@ -69,3 +84,9 @@ jobs:
       - name: Assemble Debug APK & Run Unit Tests
         working-directory: apps/android
         run: ./gradlew assembleDebug testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Upload Android Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deskpilot-android-debug-apk
+          path: apps/android/app/build/outputs/apk/debug/app-debug.apk

@@ -40,6 +40,7 @@ data class ComputerEndpointRecord(
     val osVersion: String = "",
     val capabilitiesJson: String = "[]",
     val allowedRootsJson: String = "[]",
+    val demoWorkspace: String = "",
     val hasLocalAiOnHost: Boolean = false,
     val remoteInputAllowed: Boolean = false,
     val desktopStateVersion: Long = 0L,
@@ -64,6 +65,7 @@ data class TaskStepPlan(
     val verificationJson: String = "",
     val errorMessage: String? = null,
     val bytesTransmitted: Long = 0L,
+    val appPayloadBytes: Long = 0L,
     val durationMs: Long = 0L,
     val visualFallbackUsed: Boolean = false
 )
@@ -80,6 +82,7 @@ data class OrchestrationTask(
     val consolidatedOutput: String = "",
     val verificationSummary: String = "",
     val totalStream6Bytes: Long = 0L,
+    val totalAppPayloadBytes: Long = 0L,
     val llmInferenceBytes: Long = 0L,
     val visualFallbackCount: Int = 0,
     val errorSummary: String? = null
