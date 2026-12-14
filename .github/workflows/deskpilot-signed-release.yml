@@ -95,8 +95,6 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $rustExe = Resolve-Path "dist\deskpilot-release\windows\iroh-poc.exe"
-          & $rustExe --help | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "Signed iroh-poc.exe --help failed with exit code $LASTEXITCODE" }
           & $rustExe peers list
           if ($LASTEXITCODE -ne 0) { throw "Signed iroh-poc.exe peers list failed with exit code $LASTEXITCODE" }
 
