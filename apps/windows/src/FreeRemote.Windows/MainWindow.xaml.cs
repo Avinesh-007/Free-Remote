@@ -9,6 +9,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 using FreeRemote.Windows.Capture;
+using FreeRemote.Windows.DeskPilot;
 using FreeRemote.Windows.FileTransfer;
 using FreeRemote.Windows.Input;
 using FreeRemote.Windows.Network;
@@ -41,6 +42,8 @@ public partial class MainWindow : Window
     private readonly InputInjectionService _inputService;
     private readonly FileTransferIpcClient _fileIpcClient;
     private readonly FileReceiverService _fileReceiverService;
+    private readonly DeskPilotIpcClient _deskPilotIpcClient;
+    private readonly DeskPilotService _deskPilotService;
 
     private SharingIndicatorWindow? _indicatorWindow;
     private readonly DispatcherTimer _telemetryTimer;
@@ -57,6 +60,24 @@ public partial class MainWindow : Window
         _inputService = new InputInjectionService();
         _fileIpcClient = new FileTransferIpcClient();
         _fileReceiverService = new FileReceiverService(_fileIpcClient);
+        _deskPilotIpcClient = new DeskPilotIpcClient();
+        _deskPilotService = new DeskPilotService(_deskPilotIpcClient, _inputService);
+
+        _deskPilotIpcClient.OnLog += Log;
+        _deskPilotService.OnLog += Log;
+        _deskPilotService.OnCommandActivity += (op, detail) => Log($"[DESKPILOT] {op}: {detail}");
+        _deskPilotIpcClient.OnConnected += () => Dispatcher.Invoke(() =>
+        {
+            DeskPilotStatusBadge.Text = "DeskPilot S6: Connected";
+            DeskPilotStatusBadge.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x81, 0xC7, 0x84));
+            DeskPilotStatusBorder.Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x1B, 0x38, 0x20));
+        });
+        _deskPilotIpcClient.OnDisconnected += () => Dispatcher.Invoke(() =>
+        {
+            DeskPilotStatusBadge.Text = "DeskPilot S6: Disconnected";
+            DeskPilotStatusBadge.Foreground = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0xFF, 0xA7, 0x26));
+            DeskPilotStatusBorder.Background = new SolidColorBrush(System.Windows.Media.Color.FromRgb(0x2A, 0x2A, 0x2A));
+        });
 
         // Screen Capture & Input Wiring
         _captureService.OnLog += Log;
@@ -128,6 +149,7 @@ public partial class MainWindow : Window
         // Start continuous background auto-reconnect loops
         _ipcClient.StartAutoConnect();
         _fileIpcClient.StartAutoConnect();
+        _deskPilotIpcClient.StartAutoConnect();
     }
 
     private void EnumerateMonitors()
@@ -170,19 +192,16 @@ public partial class MainWindow : Window
 
     private void RevokeControlButton_Click(object sender, RoutedEventArgs e)
     {
-        _inputService.EmergencyStop();
+        _deskPilotService.EmergencyStopAll();
     }
 
     private void OnPreviewKeyDown(object sender, KeyEventArgs e)
     {
-        // Local emergency stop shortcut: Escape or Pause immediately revokes remote input
+        // Local emergency stop shortcut: Escape or Pause immediately revokes remote input & cancels DeskPilot jobs
         if (e.Key == Key.Escape || e.Key == Key.Pause)
         {
-            if (_inputService.IsRemoteControlAllowed)
-            {
-                _inputService.EmergencyStop();
-                e.Handled = true;
-            }
+            _deskPilotService.EmergencyStopAll();
+            e.Handled = true;
         }
     }
 
@@ -442,8 +461,10 @@ public partial class MainWindow : Window
 
     private void OnWindowClosing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
-        _inputService.EmergencyStop();
+        _deskPilotService.EmergencyStopAll();
         StopSharing();
+        _deskPilotService.Dispose();
+        _deskPilotIpcClient.Dispose();
         _fileReceiverService.Dispose();
         _fileIpcClient.Dispose();
         _captureService.Dispose();

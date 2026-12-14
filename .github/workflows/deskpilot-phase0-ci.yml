@@ -1,4 +1,4 @@
-name: DeskPilot Phase 0.5 Verification CI
+name: DeskPilot Verification CI
 
 on:
   push:
@@ -31,7 +31,7 @@ jobs:
         run: cargo test --manifest-path core/experiments/iroh-poc/Cargo.toml -- --nocapture
 
   windows-dotnet:
-    name: Windows App & 41 C# Tests (.NET 10)
+    name: Windows App & DeskPilot C# Tests (.NET 10)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -45,7 +45,7 @@ jobs:
       - name: Build Windows Application (Release)
         run: dotnet build apps/windows/src/FreeRemote.Windows/FreeRemote.Windows.csproj -c Release
 
-      - name: Build & Run Windows Test Suite (41 tests)
+      - name: Build & Run Windows Test Suite
         run: |
           dotnet build apps/windows/tests/FreeRemote.Windows.Tests/FreeRemote.Windows.Tests.csproj
           dotnet run --no-build --project apps/windows/tests/FreeRemote.Windows.Tests/FreeRemote.Windows.Tests.csproj

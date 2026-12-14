@@ -14,7 +14,7 @@ public static class Program
     public static int Main(string[] args)
     {
         Console.WriteLine("============================================================");
-        Console.WriteLine("  FreeRemote Milestone 5 - Protocol & File Receiving Tests  ");
+        Console.WriteLine("  FreeRemote & DeskPilot Windows Protocol & Execution Tests ");
         Console.WriteLine("============================================================");
 
         Console.WriteLine("\n--- Stage 1: Protocol & Security Tests ---");
@@ -61,6 +61,12 @@ public static class Program
         RunTest("39. Phase 0 (SEC-3A-02): Truncated & Trailing Buffer Safe Rejection", FileReceiverTests.TestTruncatedAndTrailingPacketBufferSafeRejection);
         RunTest("40. Phase 0 (SEC-3A-03): Pending Offer & Stalled Transfer Timeouts", FileReceiverTests.TestPendingOfferAndStalledTransferTimeouts);
         RunTest("41. Phase 0 (Task 3): Capture IPC Client Auth (FRAU/FRAK) & Framing", FileReceiverTests.TestCaptureIpcClientAuthAndFraming);
+
+        Console.WriteLine("\n--- DeskPilot Windows Execution Engine & WAL Journal Tests ---");
+        DeskPilotTests.RunAll(
+            (name, act) => { RunTest(name, act); return true; },
+            (name, asyncAct) => { RunTest(name, () => asyncAct().GetAwaiter().GetResult()); return true; }
+        );
 
         Console.WriteLine("============================================================");
         Console.WriteLine($"  Results: {_testsPassed} Passed, {_testsFailed} Failed (Total: {_testsPassed + _testsFailed})");

@@ -1,7 +1,7 @@
 <Window x:Class="FreeRemote.Windows.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="FreeRemote - Windows Host (Milestone 5)"
+        Title="DeskPilot Endpoint Host (FreeRemote Core)"
         Height="780" Width="700"
         Background="#FF121212"
         Foreground="#FFFFFFFF"
@@ -37,12 +37,17 @@
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
                 <StackPanel Grid.Column="0">
-                    <TextBlock Text="FreeRemote Desktop Host" FontSize="18" FontWeight="Bold" Foreground="#FF4CAF50"/>
-                    <TextBlock Text="Milestone 5: Screen Capture, Remote Input &amp; Secure File Transfer" FontSize="12" Foreground="#FFAAAAAA"/>
+                    <TextBlock Text="DeskPilot Windows Execution Endpoint" FontSize="18" FontWeight="Bold" Foreground="#FF4CAF50"/>
+                    <TextBlock Text="Execution-Only Host (No Local AI): Stream 3-6, UIA &amp; Journaled Recovery" FontSize="12" Foreground="#FFAAAAAA"/>
                 </StackPanel>
-                <Border Grid.Column="1" x:Name="IpcStatusBorder" Background="#FF2A2A2A" CornerRadius="4" Padding="8,4" VerticalAlignment="Center">
-                    <TextBlock x:Name="IpcStatusBadge" Text="Capture IPC: Disconnected" FontSize="11" Foreground="#FFFFA726" FontWeight="SemiBold"/>
-                </Border>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Border x:Name="DeskPilotStatusBorder" Background="#FF2A2A2A" CornerRadius="4" Padding="8,4" Margin="0,0,6,0">
+                        <TextBlock x:Name="DeskPilotStatusBadge" Text="DeskPilot S6: Disconnected" FontSize="11" Foreground="#FFFFA726" FontWeight="SemiBold"/>
+                    </Border>
+                    <Border x:Name="IpcStatusBorder" Background="#FF2A2A2A" CornerRadius="4" Padding="8,4" VerticalAlignment="Center">
+                        <TextBlock x:Name="IpcStatusBadge" Text="Capture IPC: Disconnected" FontSize="11" Foreground="#FFFFA726" FontWeight="SemiBold"/>
+                    </Border>
+                </StackPanel>
             </Grid>
         </Border>
 

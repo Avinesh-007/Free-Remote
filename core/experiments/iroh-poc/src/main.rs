@@ -1,5 +1,6 @@
 mod identity;
 mod pairing;
+mod stream6;
 mod win_security;
 
 use anyhow::{anyhow, Context, Result};
@@ -1365,6 +1366,27 @@ async fn run_host(single_session: bool, strict_pairing: bool) -> Result<()> {
         .await;
     });
 
+    // 3. Start authenticated local loopback IPC listener on 127.0.0.1:49155 for DeskPilot Stream 6
+    let deskpilot_token = Arc::new(
+        generate_secure_token()
+            .map_err(|e| anyhow!("Failed to generate DeskPilot IPC token: {e}"))?,
+    );
+    let deskpilot_token_path = get_ipc_token_path_for(stream6::DPCR_TOKEN_FILE);
+    create_secure_token_file(&deskpilot_token_path, &deskpilot_token)
+        .map_err(|e| anyhow!("Failed to securely create DeskPilot token file: {e}"))?;
+    println!(
+        "[HOST:IPC_DESKPILOT] Generated 32-byte DeskPilot session token at {}",
+        deskpilot_token_path.display()
+    );
+    let _deskpilot_token_guard = TokenFileGuard::new(deskpilot_token_path.clone());
+    let deskpilot_bridge = stream6::IpcDeskPilotBridge::new();
+    let dp_bridge_srv = deskpilot_bridge.clone();
+    let dp_token_srv = deskpilot_token.clone();
+    tokio::spawn(async move {
+        stream6::run_deskpilot_ipc_server(stream6::DPCR_IPC_ADDR, dp_token_srv, dp_bridge_srv)
+            .await;
+    });
+
     // Check online status / relay discovery
     println!("[HOST:INIT] Contacting home relay for WAN reachability coordinates...");
     if timeout(RELAY_DISCOVERY_TIMEOUT, host_endpoint.online())
@@ -1473,31 +1495,62 @@ async fn run_host(single_session: bool, strict_pairing: bool) -> Result<()> {
         println!("============================================================");
         log_transport_path(&host_conn, "[HOST:NET]");
 
-        // Handle the session
         let session_stream_tx = active_stream_tx.clone();
         let session_ipc_input_tx = active_ipc_input_tx.clone();
         let session_stream5_tx = active_stream5_tx.clone();
         let session_bridge = bridge.clone();
-        if let Err(e) = handle_host_session(
-            &host_conn,
-            client_peer_id,
-            session_stream_tx,
-            session_ipc_input_tx,
-            session_stream5_tx,
-            session_bridge,
-        )
-        .await
-        {
-            eprintln!("[HOST:ERROR] Session encountered error: {e}");
-        }
+        let session_dp_bridge = deskpilot_bridge.clone();
 
         if single_session {
+            if let Err(e) = handle_host_session_with_stream6(
+                &host_conn,
+                client_peer_id,
+                session_stream_tx,
+                session_ipc_input_tx,
+                session_stream5_tx,
+                session_bridge,
+                Some(session_dp_bridge),
+            )
+            .await
+            {
+                eprintln!("[HOST:ERROR] Session encountered error: {e}");
+            }
             println!("[HOST:DONE] Single-session completed. Shutting down.");
             break;
         } else {
-            println!(
-                "\n[HOST:LISTEN] Session ended. Waiting for next incoming client connection..."
-            );
+            // Bounded concurrent authorized sessions (up to 4 simultaneous sessions with isolated Stream 6 tags)
+            static SESSION_SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+                std::sync::OnceLock::new();
+            let sem = SESSION_SEM
+                .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(4)))
+                .clone();
+
+            match sem.try_acquire_owned() {
+                Ok(permit) => {
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        if let Err(e) = handle_host_session_with_stream6(
+                            &host_conn,
+                            client_peer_id,
+                            session_stream_tx,
+                            session_ipc_input_tx,
+                            session_stream5_tx,
+                            session_bridge,
+                            Some(session_dp_bridge),
+                        )
+                        .await
+                        {
+                            eprintln!("[HOST:ERROR] Session [{client_peer_id}] error: {e}");
+                        }
+                    });
+                }
+                Err(_) => {
+                    eprintln!(
+                        "[HOST:LIMIT] Maximum concurrent authorized sessions (4) active; rejecting [{client_peer_id}]."
+                    );
+                    host_conn.close(429u32.into(), b"Session limit reached");
+                }
+            }
         }
     }
 
@@ -2060,6 +2113,27 @@ async fn handle_host_session(
     active_stream5_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
     bridge: Arc<IpcFileBridge>,
 ) -> Result<()> {
+    handle_host_session_with_stream6(
+        conn,
+        client_id,
+        active_stream_tx,
+        active_ipc_input_tx,
+        active_stream5_tx,
+        bridge,
+        None,
+    )
+    .await
+}
+
+async fn handle_host_session_with_stream6(
+    conn: &iroh::endpoint::Connection,
+    client_id: EndpointId,
+    active_stream_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+    active_ipc_input_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+    active_stream5_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+    bridge: Arc<IpcFileBridge>,
+    deskpilot_bridge: Option<Arc<stream6::IpcDeskPilotBridge>>,
+) -> Result<()> {
     // 1. Stream 1: Accept client stream
     println!("[HOST:STREAM1] Awaiting client-initiated bidirectional stream...");
     let (mut host_send1, mut host_recv1) = timeout(IO_TIMEOUT, conn.accept_bi())
@@ -2168,6 +2242,46 @@ async fn handle_host_session(
         "[HOST:STREAM5] Stream 5 ready beacon sent. Android file transfer channel established."
     );
 
+    // 6. Stream 6: Optional DeskPilot structured command/result orchestration stream
+    let mut s6_tasks: Option<(
+        u32,
+        Arc<stream6::IpcDeskPilotBridge>,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+    )> = None;
+    if let Some(dp_bridge) = deskpilot_bridge {
+        println!("[HOST:STREAM6] Opening dedicated Iroh Stream 6 for DeskPilot orchestration...");
+        let (mut stream6_send, stream6_recv) = timeout(IO_TIMEOUT, conn.open_bi())
+            .await
+            .context("Timed out opening DeskPilot stream 6")?
+            .context("Failed to open DeskPilot stream 6")?;
+
+        stream6_send
+            .write_all(stream6::STREAM6_BEACON)
+            .await
+            .context("Failed to write Stream 6 ready beacon")?;
+        stream6_send
+            .flush()
+            .await
+            .context("Failed to flush Stream 6 ready beacon")?;
+
+        let session_tag = dp_bridge.allocate_session_tag();
+        let (s6_tx, s6_rx) = mpsc::channel::<Vec<u8>>(64);
+        dp_bridge.register_peer_sender(session_tag, s6_tx).await;
+
+        let dp_r = dp_bridge.clone();
+        let s6_reader_task = tokio::spawn(async move {
+            stream6::run_stream6_peer_reader(stream6_recv, dp_r, session_tag, client_id).await;
+        });
+        let s6_writer_task = tokio::spawn(async move {
+            stream6::run_stream6_peer_writer(stream6_send, s6_rx, client_id, session_tag).await;
+        });
+        println!(
+            "[HOST:STREAM6] Stream 6 ready beacon sent (session_tag={session_tag}). DeskPilot control active."
+        );
+        s6_tasks = Some((session_tag, dp_bridge, s6_reader_task, s6_writer_task));
+    }
+
     println!("[HOST:SESSION] Authenticated persistent session active with Client [{client_id}]. Connection remains open indefinitely.");
     println!("[HOST:STREAM3] Dedicated Stream 3 live & ready! Waiting for desktop screen frames from Windows app...");
     println!("[HOST:STREAM4] Dedicated Stream 4 live & ready! Listening for remote input commands from Client...");
@@ -2199,6 +2313,7 @@ async fn handle_host_session(
 
     // Create a bounded channel with capacity 2 (drops lagging frames to keep latency minimal)
     let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(2);
+    let frame_tx_ref = frame_tx.clone();
     {
         let mut lock = active_stream_tx.lock().await;
         *lock = Some(frame_tx);
@@ -2257,14 +2372,25 @@ async fn handle_host_session(
         }
     }
 
-    // Deregister transmitters
+    // Deregister transmitters only if still pointing to this session
     {
         let mut lock = active_stream_tx.lock().await;
-        *lock = None;
+        if lock
+            .as_ref()
+            .is_some_and(|current| current.same_channel(&frame_tx_ref))
+        {
+            *lock = None;
+        }
     }
     {
         let mut lock = active_stream5_tx.lock().await;
         *lock = None;
+    }
+
+    if let Some((session_tag, dp_bridge, s6_reader_task, s6_writer_task)) = s6_tasks {
+        dp_bridge.unregister_peer_sender(session_tag).await;
+        s6_reader_task.abort();
+        s6_writer_task.abort();
     }
 
     // Terminate input and file transfer tasks and finish stream sends
@@ -4917,5 +5043,139 @@ mod tests {
         assert_eq!(c2_buf, frin);
 
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_end_to_end_iroh_stream6_pipeline() {
+        let host_ep = Endpoint::builder(presets::N0)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let client_ep = Endpoint::builder(presets::N0)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+
+        let host_addr = host_ep.addr();
+        let client_id = client_ep.id();
+        let token = Arc::new([0x33u8; 32]);
+        let bridge = stream6::IpcDeskPilotBridge::new();
+
+        let (port_tx, port_rx) = oneshot::channel::<u16>();
+        let ipc_bridge = bridge.clone();
+        let ipc_token = token.clone();
+        let ipc_srv = tokio::spawn(async move {
+            stream6::run_deskpilot_ipc_server_on(
+                "127.0.0.1:0",
+                ipc_token,
+                ipc_bridge,
+                Some(port_tx),
+            )
+            .await;
+        });
+        let ipc_port = port_rx.await.unwrap();
+
+        // Mock Windows DeskPilot execution endpoint authenticating over loopback IPC
+        let tok_win = token.clone();
+        let win_task = tokio::spawn(async move {
+            let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", ipc_port))
+                .await
+                .unwrap();
+            authenticate_test_stream(&mut sock, &tok_win).await;
+
+            let mut hdr = [0u8; stream6::DPCR_HEADER_SIZE];
+            sock.read_exact(&mut hdr).await.unwrap();
+            let parsed = stream6::parse_dpcr_header(&hdr).unwrap();
+            assert_eq!(parsed.msg_type, stream6::MSG_COMMAND_REQUEST);
+            let mut body = vec![0u8; parsed.payload_len as usize];
+            sock.read_exact(&mut body).await.unwrap();
+
+            let ack = stream6::build_dpcr_packet(
+                stream6::MSG_COMMAND_RESULT,
+                parsed.sequence,
+                parsed.session_tag,
+                r#"{"commandId":"cmd-1","status":"SUCCEEDED","stateVersion":2}"#,
+            )
+            .unwrap();
+            sock.write_all(&ack).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let dp_bridge_host = bridge.clone();
+        let host_task = tokio::spawn(async move {
+            let incoming = host_ep.accept().await.unwrap();
+            let host_conn = incoming.await.unwrap();
+            let active_s3 = Arc::new(Mutex::new(None));
+            let active_s4 = Arc::new(Mutex::new(None));
+            let active_s5 = Arc::new(Mutex::new(None));
+            let file_bridge = Arc::new(IpcFileBridge::new(active_s5.clone()));
+            let _ = handle_host_session_with_stream6(
+                &host_conn,
+                client_id,
+                active_s3,
+                active_s4,
+                active_s5,
+                file_bridge,
+                Some(dp_bridge_host),
+            )
+            .await;
+        });
+
+        let client_conn = client_ep.connect(host_addr, ALPN).await.unwrap();
+        let (mut c_s1_send, mut c_s1_recv) = client_conn.open_bi().await.unwrap();
+        c_s1_send
+            .write_all(b"FreeRemote::ClientPing: s6")
+            .await
+            .unwrap();
+        c_s1_send.finish().unwrap();
+        let _ = c_s1_recv.read_to_end(4096).await.unwrap();
+
+        let (mut c_s2_send, mut c_s2_recv) = client_conn.accept_bi().await.unwrap();
+        let _ = c_s2_recv.read_to_end(4096).await.unwrap();
+        c_s2_send
+            .write_all(b"FreeRemote::ClientAck: s6")
+            .await
+            .unwrap();
+        c_s2_send.finish().unwrap();
+
+        // Accept streams 3, 4, 5, 6 and verify beacons
+        let mut s6_streams = None;
+        for _ in 0..4 {
+            let (s, mut r) = client_conn.accept_bi().await.unwrap();
+            let mut b = [0u8; 16];
+            r.read_exact(&mut b).await.unwrap();
+            if &b == stream6::STREAM6_BEACON {
+                s6_streams = Some((s, r));
+            }
+        }
+        let (mut s6_send, mut s6_recv) = s6_streams.expect("Stream 6 not opened by host");
+
+        let req = stream6::build_dpcr_packet(
+            stream6::MSG_COMMAND_REQUEST,
+            1,
+            0,
+            r#"{"taskId":"t1","commandId":"cmd-1","op":"fs.list"}"#,
+        )
+        .unwrap();
+        s6_send.write_all(&req).await.unwrap();
+        s6_send.flush().await.unwrap();
+
+        let mut res_hdr = [0u8; stream6::DPCR_HEADER_SIZE];
+        timeout(Duration::from_secs(5), s6_recv.read_exact(&mut res_hdr))
+            .await
+            .unwrap()
+            .unwrap();
+        let res_parsed = stream6::parse_dpcr_header(&res_hdr).unwrap();
+        assert_eq!(res_parsed.msg_type, stream6::MSG_COMMAND_RESULT);
+        let mut res_body = vec![0u8; res_parsed.payload_len as usize];
+        s6_recv.read_exact(&mut res_body).await.unwrap();
+        assert!(String::from_utf8(res_body).unwrap().contains("SUCCEEDED"));
+
+        client_conn.close(0u32.into(), b"done");
+        let _ = win_task.await;
+        let _ = host_task.await;
+        ipc_srv.abort();
     }
 }

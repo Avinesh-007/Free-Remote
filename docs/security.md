@@ -1,36 +1,24 @@
-# FreeRemote Security & Privacy Model
+# DeskPilot Security Model & Trust Boundaries
 
-FreeRemote is designed with a "security-by-default, zero-knowledge" philosophy. Because remote access tools have high privilege, the system enforces strict safeguards at every layer.
+## 1. Identity, Pairing & Transport Security
 
----
+- **Persistent Windows Host Identity (`identity.rs`):** Ed25519 keypair persisted inside Windows DPAPI (`CryptProtectData` scoped to current Windows user) at `%LOCALAPPDATA%\FreeRemote\host_identity.dpapi` (`FRID` magic envelope). Corrupted files are quarantined rather than silently reused without logging secrets.
+- **Mutual QUIC TLS 1.3 + Explicit Peer Allowlist (`pairing.rs`):** Every incoming QUIC connection presents an authenticated peer `EndpointId`. `authorize_peer_connection` checks the DPAPI-protected allowlist (`authorized_peers.dpapi`) *before* opening Streams 1–6 and closes unauthorized peers with error `403`. Peers are managed via `peers list|approve|revoke` and `--strict-pairing`.
+- **Loopback IPC Authentication (`win_security.rs`, `LoopbackIpcAuth.cs`):** All three local bridges (`127.0.0.1:49152`, `49154`, `49155`) require a 32-byte CSPRNG session token written under explicit owner-only NTFS ACL (`O:{sid}D:P(A;;GA;;;{sid})`, `CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT`). Clients must complete the 36-byte `FRAU` -> `FRAK` constant-time handshake within 2 seconds before any frame, input, file, or DeskPilot command packet is accepted or replaces active handlers.
 
-## Core Security Pillars
+## 2. Relay Infrastructure & Network Trust Boundaries
 
-### 1. No Mandatory User Accounts
-- Users are not required to create accounts, supply email addresses, or store passwords on central servers.
-- Devices are identified solely by cryptographic public keys generated locally on the device (Ed25519).
+DeskPilot inherits `iroh`'s QUIC transport with NAT traversal (direct UDP hole-punching) and home DERP relay fallback:
+- **End-to-End Encrypted Payloads:** QUIC TLS 1.3 keys negotiate end-to-end between Android's Ed25519 keypair and the Windows host's Ed25519 keypair. Relays cannot read screen frames, `DPCR` arguments, document contents, or transferred files.
+- **Metadata Observable by Relay Infrastructure (Honest Boundary):** When NAT forces relay fallback, relay operators can observe both peers' public `EndpointId`s, connection start/stop timing, source IP addresses, and ciphertext packet sizes/timing. Relays can also drop traffic (DoS). Users requiring strict traffic-analysis immunity must connect directly over LAN/VPN where relay hops are avoided.
 
-### 2. Cryptographic Device Pairing
-- **One-Time Pairing Exchange:** When an Android device connects to a Windows host for the first time, a short-lived numeric pairing code or QR code is used to perform a mutual cryptographic handshake.
-- **Key Exchange:** Both peers establish an authenticated session using Diffie-Hellman (X25519) combined with their static Ed25519 identity keys.
-- **Known Device Registry:** Paired devices are stored locally in an authorized-peers store on the host machine.
+## 3. Execution-Boundary Safeguards on Windows
 
-### 3. Explicit Host Approval for Connections
-- When an incoming connection request is received from a new or known device, the Windows host can require interactive user approval.
-- The approval dialog displays the connecting device's name, fingerprint, and timestamp.
-- No remote party can initiate a session silently without host awareness.
+- **No Arbitrary Shell Execution:** `Tier1NativeExecutor` exposes fixed, allowlisted native operations (`fs.*`, `doc.*`, `sys.info`, `clipboard.*`, `app.launch_allowlisted`) and rejects non-allowlisted executables (`powershell.exe`, `cmd.exe`, etc.) on both Android (`PlanPolicyValidator`) and Windows (`DeskPilotService`).
+- **Path Containment & Reparse-Point Protection:** File reads/writes/searches are restricted strictly to configured permitted directories (defaulting to `%USERPROFILE%\Documents`, `Desktop`, `Downloads`), validated through `FileTransferProtocol.SanitizeFileName`, `ValidateDestinationContainment`, and ancestor reparse-point checks. Standard NTFS TOCTOU race limitations between path validation and file promotion remain documented; atomic sibling temp files with `FileMode.CreateNew` minimize exposure windows.
+- **Remote Input & Clipboard Gating:** `InputInjectionService` starts with `IsRemoteControlAllowed = false`. UIA writes (`uia.invoke`, `uia.set_value`, `uia.select_item`), `visual.click`, `visual.type_text`, and `clipboard.set` fail closed (`PERMISSION_DENIED`) unless enabled by the Windows owner. Local **Esc** / **Pause** or UI **Emergency Stop** immediately revokes input and cancels in-flight DeskPilot tasks.
 
-### 4. Visible Remote-Session Indicator
-- Whenever a remote session is active, FreeRemote displays a persistent, visible on-screen indicator on the Windows desktop.
-- The indicator provides immediate one-click disconnection capabilities for the local user.
-- Prevents stealth or unauthorized background access.
+## 4. Android Credential & Data Protection
 
-### 5. End-to-End Encryption (E2EE)
-- All network channels (video frames, input simulation, clipboard sync, file transfer) are encrypted end-to-end using authenticated encryption (AEAD: ChaCha20-Poly1305).
-- Intermediate coordination servers or relay nodes never possess the session encryption keys and cannot decrypt or tamper with session payloads.
-
-### 6. Fine-Grained Permissions
-- Local host users can configure granular permissions:
-  - Allow / Disallow remote mouse & keyboard control (View-only mode).
-  - Allow / Disallow clipboard synchronization.
-  - Allow / Disallow file transfer.
+- **External LLM API Keys:** Encrypted at rest using `AndroidKeyStore` (`AES/GCM/NoPadding`, 256-bit key alias `deskpilot_llm_secret_key_v1`) in `AndroidKeystoreSecretStore.kt`. Zero hardcoded API keys exist in source code or build files.
+- **Privacy Logging Hygiene:** Passwords, raw API keys, session IPC tokens, private Ed25519 bytes, keystroke payloads, and full document bodies are excluded from diagnostic logs.
