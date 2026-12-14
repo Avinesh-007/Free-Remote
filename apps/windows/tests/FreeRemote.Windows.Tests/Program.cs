@@ -57,6 +57,10 @@ public static class Program
         RunTest("35. Stage 3A: Windows Restart With Unknown Transfer State", FileReceiverTests.TestWindowsClientRestartUnknownTransferStateImmediateCancel);
         RunTest("36. Stage 3A: IPC Client Handshake (FRAU/FRAK) & Packet Exchange", FileReceiverTests.TestFileTransferIpcClientHandshakeAndCommunication);
         RunTest("37. Stage 3A: IPC Client Invalid Handshake Rejection", FileReceiverTests.TestFileTransferIpcClientInvalidTokenRejection);
+        RunTest("38. Phase 0 (SEC-3A-01): Concurrent Offer Rejected Without Overwrite", FileReceiverTests.TestConcurrentOfferRejectedWithoutOverwritingPendingOrActiveState);
+        RunTest("39. Phase 0 (SEC-3A-02): Truncated & Trailing Buffer Safe Rejection", FileReceiverTests.TestTruncatedAndTrailingPacketBufferSafeRejection);
+        RunTest("40. Phase 0 (SEC-3A-03): Pending Offer & Stalled Transfer Timeouts", FileReceiverTests.TestPendingOfferAndStalledTransferTimeouts);
+        RunTest("41. Phase 0 (Task 3): Capture IPC Client Auth (FRAU/FRAK) & Framing", FileReceiverTests.TestCaptureIpcClientAuthAndFraming);
 
         Console.WriteLine("============================================================");
         Console.WriteLine($"  Results: {_testsPassed} Passed, {_testsFailed} Failed (Total: {_testsPassed + _testsFailed})");

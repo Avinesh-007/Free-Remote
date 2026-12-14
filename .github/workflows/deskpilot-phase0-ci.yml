@@ -1,0 +1,64 @@
+name: DeskPilot Phase 0.5 Verification CI
+
+on:
+  push:
+    branches:
+      - "deskpilot/**"
+  workflow_dispatch:
+
+jobs:
+  rust-and-windows:
+    name: Rust & Windows (.NET 10)
+    runs-on: windows-latest
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target-ci
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path core/experiments/iroh-poc/Cargo.toml --check
+
+      - name: Cargo check (including tests)
+        run: cargo check --tests --manifest-path core/experiments/iroh-poc/Cargo.toml
+
+      - name: Run Rust unit & E2E tests
+        run: cargo test --manifest-path core/experiments/iroh-poc/Cargo.toml -- --nocapture
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Build Windows Application (Release)
+        run: dotnet build apps/windows/src/FreeRemote.Windows/FreeRemote.Windows.csproj -c Release
+
+      - name: Build & Run Windows Test Suite (41 tests)
+        run: |
+          dotnet build apps/windows/tests/FreeRemote.Windows.Tests/FreeRemote.Windows.Tests.csproj
+          dotnet run --no-build --project apps/windows/tests/FreeRemote.Windows.Tests/FreeRemote.Windows.Tests.csproj
+
+  android:
+    name: Android Build & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Grant gradlew execute permission
+        run: chmod +x apps/android/gradlew
+
+      - name: Assemble Debug APK & Run Unit Tests
+        working-directory: apps/android
+        run: ./gradlew assembleDebug testDebugUnitTest --no-daemon --stacktrace

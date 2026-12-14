@@ -5,6 +5,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using FreeRemote.Windows.Network;
 
 namespace FreeRemote.Windows.FileTransfer;
 
@@ -56,23 +57,7 @@ public class FileTransferIpcClient : IDisposable
     /// <summary>
     /// Resolves canonical path to %LOCALAPPDATA%\FreeRemote\ipc_file_transfer.token.
     /// </summary>
-    public static string GetDefaultTokenPath()
-    {
-        string? localAppData = Environment.GetEnvironmentVariable("LOCALAPPDATA");
-        if (string.IsNullOrWhiteSpace(localAppData))
-        {
-            string? userProfile = Environment.GetEnvironmentVariable("USERPROFILE");
-            if (!string.IsNullOrWhiteSpace(userProfile))
-            {
-                localAppData = Path.Combine(userProfile, "AppData", "Local");
-            }
-            else
-            {
-                localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            }
-        }
-        return Path.Combine(localAppData, "FreeRemote", "ipc_file_transfer.token");
-    }
+    public static string GetDefaultTokenPath() => LoopbackIpcAuth.GetTokenPath("ipc_file_transfer.token");
 
     /// <summary>
     /// Starts background continuous auto-reconnection loop.
@@ -130,32 +115,15 @@ public class FileTransferIpcClient : IDisposable
                     await client.ConnectAsync(Host, _port, connectCts.Token);
                     NetworkStream stream = client.GetStream();
 
-                    // 3. Authenticate with FRAU handshake within 2 seconds
-                    using var authCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-                    authCts.CancelAfter(TimeSpan.FromSeconds(2));
-
-                    byte[] authPayload = new byte[AuthPacketLength];
-                    Buffer.BlockCopy(AuthMagic, 0, authPayload, 0, 4);
-                    Buffer.BlockCopy(secretToken, 0, authPayload, 4, TokenLength);
-
-                    await stream.WriteAsync(authPayload.AsMemory(0, AuthPacketLength), authCts.Token);
-                    await stream.FlushAsync(authCts.Token);
-
-                    // 4. Await 4-byte FRAK acknowledgment
-                    byte[] ackBuffer = new byte[4];
-                    int ackRead = 0;
-                    while (ackRead < 4)
+                    // 3. Authenticate with FRAU -> FRAK handshake within 2 seconds
+                    try
                     {
-                        int read = await stream.ReadAsync(ackBuffer.AsMemory(ackRead, 4 - ackRead), authCts.Token);
-                        if (read == 0)
-                            throw new IOException("Host closed connection during authentication.");
-                        ackRead += read;
+                        await LoopbackIpcAuth.AuthenticateAsync(stream, _customTokenPath, token);
                     }
-
-                    if (ackBuffer[0] != AuthAck[0] || ackBuffer[1] != AuthAck[1] ||
-                        ackBuffer[2] != AuthAck[2] || ackBuffer[3] != AuthAck[3])
+                    catch
                     {
-                        throw new InvalidDataException("Invalid authentication response received from Host.");
+                        client.Close();
+                        throw;
                     }
 
                     lock (_stateLock)

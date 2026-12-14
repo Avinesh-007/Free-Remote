@@ -10,10 +10,13 @@ namespace FreeRemote.Windows.Network;
 
 public class CaptureIpcClient : IDisposable
 {
-    private const string Host = "127.0.0.1";
-    private const int Port = 49152;
+    public const string Host = "127.0.0.1";
+    public const int DefaultPort = 49152;
+    private const int Port = DefaultPort;
     private const int ReconnectIntervalMs = 1500; // Continuous 1.5-second reconnect loop
 
+    private readonly string _tokenPath;
+    private readonly int _port;
     private readonly object _lock = new();
     private TcpClient? _tcpClient;
     private NetworkStream? _networkStream;
@@ -32,6 +35,14 @@ public class CaptureIpcClient : IDisposable
     public event Action? OnDisconnected;
     public event Action<byte[]>? OnInputPacketReceived;
 
+    public CaptureIpcClient(string? customTokenPath = null, int port = DefaultPort)
+    {
+        _tokenPath = customTokenPath ?? GetDefaultTokenPath();
+        _port = port;
+    }
+
+    public static string GetDefaultTokenPath() => LoopbackIpcAuth.GetTokenPath("ipc_capture_input.token");
+
     /// <summary>
     /// Starts the continuous background auto-reconnect loop on app startup.
     /// Probes 127.0.0.1:49152 every 1.5 seconds when not connected.
@@ -49,7 +60,7 @@ public class CaptureIpcClient : IDisposable
 
     private async Task ReconnectLoopAsync(CancellationToken token)
     {
-        OnLog?.Invoke($"[IPC:INIT] Continuous auto-reconnect active for {Host}:{Port} (1.5s interval)...");
+        OnLog?.Invoke($"[IPC:INIT] Continuous auto-reconnect active for {Host}:{_port} (1.5s interval)...");
 
         while (!token.IsCancellationRequested)
         {
@@ -57,6 +68,17 @@ public class CaptureIpcClient : IDisposable
             {
                 try
                 {
+                    if (!File.Exists(_tokenPath))
+                    {
+                        _consecutiveFailures++;
+                        if (_consecutiveFailures == 1 || _consecutiveFailures % 10 == 0)
+                        {
+                            OnLog?.Invoke($"[IPC:WAIT] Token file not found at '{_tokenPath}'. Rust Host may still be starting...");
+                        }
+                        await Task.Delay(ReconnectIntervalMs, token);
+                        continue;
+                    }
+
                     var client = new TcpClient();
                     // Disable Nagle's algorithm for immediate frame packet transmission
                     client.NoDelay = true;
@@ -64,9 +86,20 @@ public class CaptureIpcClient : IDisposable
                     using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(token);
                     connectCts.CancelAfter(1400);
 
-                    await client.ConnectAsync(Host, Port, connectCts.Token);
+                    await client.ConnectAsync(Host, _port, connectCts.Token);
 
                     NetworkStream stream = client.GetStream();
+
+                    try
+                    {
+                        await LoopbackIpcAuth.AuthenticateAsync(stream, _tokenPath, token);
+                    }
+                    catch
+                    {
+                        client.Close();
+                        throw;
+                    }
+
                     lock (_lock)
                     {
                         _tcpClient = client;
@@ -75,7 +108,7 @@ public class CaptureIpcClient : IDisposable
                         _consecutiveFailures = 0;
                     }
 
-                    OnLog?.Invoke($"[IPC:CONNECTED] Successfully linked to local FreeRemote Rust Host on port {Port}.");
+                    OnLog?.Invoke($"[IPC:CONNECTED] Authenticated and linked to local FreeRemote Rust Host on port {_port}.");
                     OnConnected?.Invoke();
 
                     // Start background input packet receiver loop
@@ -91,12 +124,12 @@ public class CaptureIpcClient : IDisposable
                     // Log connection failures instead of silently swallowing them
                     if (_consecutiveFailures == 1)
                     {
-                        OnLog?.Invoke($"[IPC:WAIT] Rust Host not yet listening at {Host}:{Port} ({ex.Message}). Retrying every 1.5s...");
+                        OnLog?.Invoke($"[IPC:WAIT] Rust Host auth/connect pending at {Host}:{_port} ({ex.Message}). Retrying every 1.5s...");
                     }
                     else if (_consecutiveFailures % 10 == 0)
                     {
                         // Periodically re-log status every ~15s so user knows it's actively trying
-                        OnLog?.Invoke($"[IPC:RETRY] Probing {Host}:{Port}... ({_consecutiveFailures} attempts: {ex.Message})");
+                        OnLog?.Invoke($"[IPC:RETRY] Probing {Host}:{_port}... ({_consecutiveFailures} attempts: {ex.Message})");
                     }
                 }
             }

@@ -1,8 +1,13 @@
+mod identity;
+mod pairing;
+mod win_security;
+
 use anyhow::{anyhow, Context, Result};
 use iroh::{endpoint::presets, Endpoint, EndpointAddr, EndpointId};
 use std::collections::VecDeque;
 use std::env;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -255,8 +260,6 @@ pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 
 #[cfg(windows)]
 #[link(name = "bcrypt")]
-#[link(name = "advapi32")]
-#[link(name = "kernel32")]
 extern "system" {
     fn BCryptGenRandom(
         h_algorithm: *mut std::ffi::c_void,
@@ -264,80 +267,6 @@ extern "system" {
         cb_buffer: u32,
         dw_flags: u32,
     ) -> i32;
-    fn GetCurrentProcess() -> *mut std::ffi::c_void;
-    fn OpenProcessToken(
-        process_handle: *mut std::ffi::c_void,
-        desired_access: u32,
-        token_handle: *mut *mut std::ffi::c_void,
-    ) -> i32;
-    fn GetTokenInformation(
-        token_handle: *mut std::ffi::c_void,
-        token_information_class: u32,
-        token_information: *mut std::ffi::c_void,
-        token_information_length: u32,
-        return_length: *mut u32,
-    ) -> i32;
-    fn ConvertSidToStringSidW(sid: *mut std::ffi::c_void, string_sid: *mut *mut u16) -> i32;
-    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
-        string_security_descriptor: *const u16,
-        string_sd_revision: u32,
-        security_descriptor: *mut *mut std::ffi::c_void,
-        security_descriptor_size: *mut u32,
-    ) -> i32;
-    fn GetSecurityDescriptorDacl(
-        p_security_descriptor: *mut std::ffi::c_void,
-        lpb_dacl_present: *mut i32,
-        p_dacl: *mut *mut std::ffi::c_void,
-        lpb_dacl_defaulted: *mut i32,
-    ) -> i32;
-    fn GetNamedSecurityInfoW(
-        p_object_name: *const u16,
-        object_type: u32,
-        security_info: u32,
-        ppsid_owner: *mut *mut std::ffi::c_void,
-        ppsid_group: *mut *mut std::ffi::c_void,
-        pp_dacl: *mut *mut std::ffi::c_void,
-        pp_sacl: *mut *mut std::ffi::c_void,
-        pp_security_descriptor: *mut *mut std::ffi::c_void,
-    ) -> u32;
-    fn SetNamedSecurityInfoW(
-        p_object_name: *const u16,
-        object_type: u32,
-        security_info: u32,
-        psid_owner: *mut std::ffi::c_void,
-        psid_group: *mut std::ffi::c_void,
-        p_dacl: *mut std::ffi::c_void,
-        p_sacl: *mut std::ffi::c_void,
-    ) -> u32;
-    fn EqualSid(p_sid1: *mut std::ffi::c_void, p_sid2: *mut std::ffi::c_void) -> i32;
-    fn CreateFileW(
-        lp_file_name: *const u16,
-        dw_desired_access: u32,
-        dw_share_mode: u32,
-        lp_security_attributes: *mut std::ffi::c_void,
-        dw_creation_disposition: u32,
-        dw_flags_and_attributes: u32,
-        h_template_file: *mut std::ffi::c_void,
-    ) -> *mut std::ffi::c_void;
-    fn WriteFile(
-        h_file: *mut std::ffi::c_void,
-        lp_buffer: *const u8,
-        n_number_of_bytes_to_write: u32,
-        lp_number_of_bytes_written: *mut u32,
-        lp_overlapped: *mut std::ffi::c_void,
-    ) -> i32;
-    fn FlushFileBuffers(h_file: *mut std::ffi::c_void) -> i32;
-    fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
-    fn LocalFree(h_mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
-    fn GetLastError() -> u32;
-}
-
-#[cfg(windows)]
-#[repr(C)]
-struct SecurityAttributes {
-    n_length: u32,
-    lp_security_descriptor: *mut std::ffi::c_void,
-    b_inherit_handle: i32,
 }
 
 /// Generates a cryptographically secure 32-byte random token using OS CSPRNG.
@@ -373,358 +302,71 @@ pub fn generate_secure_token() -> Result<[u8; 32], String> {
     Ok(token)
 }
 
-/// Resolves the canonical path to the IPC token file: %LOCALAPPDATA%\FreeRemote\ipc_file_transfer.token
+/// Resolves the canonical path to the File Transfer IPC token file: %LOCALAPPDATA%\FreeRemote\ipc_file_transfer.token
 pub fn get_ipc_token_path() -> PathBuf {
-    let base = if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
-        PathBuf::from(local_app_data)
-    } else if let Ok(user_profile) = env::var("USERPROFILE") {
-        PathBuf::from(user_profile).join("AppData").join("Local")
-    } else {
-        env::temp_dir()
-    };
-    base.join("FreeRemote").join("ipc_file_transfer.token")
+    win_security::get_app_data_dir().join("ipc_file_transfer.token")
 }
 
-#[cfg(windows)]
-fn to_wide_null(s: &std::ffi::OsStr) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    s.encode_wide().chain(std::iter::once(0)).collect()
+/// Resolves the canonical path to the Capture/Input IPC token file: %LOCALAPPDATA%\FreeRemote\ipc_capture_input.token
+pub fn get_capture_ipc_token_path() -> PathBuf {
+    win_security::get_app_data_dir().join("ipc_capture_input.token")
 }
 
-#[cfg(windows)]
-fn get_current_user_sid_string() -> Result<(String, Vec<u8>), String> {
-    const TOKEN_QUERY: u32 = 0x0008;
-    const TOKEN_USER: u32 = 1;
-
-    unsafe {
-        let mut token_handle: *mut std::ffi::c_void = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_handle) == 0 {
-            return Err(format!("OpenProcessToken failed: {}", GetLastError()));
-        }
-
-        let mut return_len: u32 = 0;
-        let _ = GetTokenInformation(
-            token_handle,
-            TOKEN_USER,
-            std::ptr::null_mut(),
-            0,
-            &mut return_len,
-        );
-        if return_len == 0 {
-            CloseHandle(token_handle);
-            return Err(format!(
-                "GetTokenInformation size query failed: {}",
-                GetLastError()
-            ));
-        }
-
-        let mut buffer = vec![0u8; return_len as usize];
-        if GetTokenInformation(
-            token_handle,
-            TOKEN_USER,
-            buffer.as_mut_ptr() as *mut std::ffi::c_void,
-            return_len,
-            &mut return_len,
-        ) == 0
-        {
-            CloseHandle(token_handle);
-            return Err(format!("GetTokenInformation failed: {}", GetLastError()));
-        }
-        CloseHandle(token_handle);
-
-        let sid_ptr = *(buffer.as_ptr() as *const *mut std::ffi::c_void);
-        if sid_ptr.is_null() {
-            return Err("TokenUser Sid pointer is null".to_string());
-        }
-
-        let mut string_sid_ptr: *mut u16 = std::ptr::null_mut();
-        if ConvertSidToStringSidW(sid_ptr, &mut string_sid_ptr) == 0 {
-            return Err(format!("ConvertSidToStringSidW failed: {}", GetLastError()));
-        }
-
-        let mut len = 0;
-        while *string_sid_ptr.add(len) != 0 {
-            len += 1;
-        }
-        let slice = std::slice::from_raw_parts(string_sid_ptr, len);
-        let sid_string = String::from_utf16_lossy(slice);
-        LocalFree(string_sid_ptr as *mut std::ffi::c_void);
-
-        Ok((sid_string, buffer))
-    }
-}
-
-#[cfg(windows)]
-fn verify_safe_to_replace_token_file(
-    path: &Path,
-    expected_user_sid: *mut std::ffi::c_void,
-) -> Result<bool, String> {
-    use std::os::windows::fs::MetadataExt;
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(format!("Failed to query token file metadata: {e}")),
-    };
-
-    if !meta.is_file() {
-        return Err(format!(
-            "Existing token path {} is not a regular file",
-            path.display()
-        ));
-    }
-    if meta.file_type().is_symlink() {
-        return Err(format!(
-            "Existing token path {} is a symbolic link",
-            path.display()
-        ));
-    }
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x00000400;
-    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-        return Err(format!(
-            "Existing token path {} is a reparse point",
-            path.display()
-        ));
-    }
-
-    const SE_FILE_OBJECT: u32 = 1;
-    const OWNER_SECURITY_INFORMATION: u32 = 0x00000001;
-
-    let wide_path = to_wide_null(path.as_os_str());
-    unsafe {
-        let mut owner_sid: *mut std::ffi::c_void = std::ptr::null_mut();
-        let mut sec_desc: *mut std::ffi::c_void = std::ptr::null_mut();
-
-        let status = GetNamedSecurityInfoW(
-            wide_path.as_ptr(),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION,
-            &mut owner_sid,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut sec_desc,
-        );
-
-        if status != 0 {
-            return Err(format!(
-                "GetNamedSecurityInfoW failed with error code: {}",
-                status
-            ));
-        }
-
-        let is_owner = EqualSid(owner_sid, expected_user_sid);
-        LocalFree(sec_desc);
-
-        if is_owner == 0 {
-            return Err(format!(
-                "Existing token file {} is not owned by current user",
-                path.display()
-            ));
-        }
-    }
-
-    Ok(true)
-}
-
-/// Atomically and securely creates the token file with restrictive permissions from creation.
+/// Atomically and securely creates a token file with restrictive permissions from creation.
 pub fn create_secure_token_file(token_path: &Path, token: &[u8; 32]) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
+    win_security::write_private_file(token_path, token)
+}
 
-        // 1. Ensure parent directory exists and is safe
-        let parent = token_path
-            .parent()
-            .ok_or_else(|| "Token path has no parent directory".to_string())?;
-        if !parent.exists() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "Failed to create token parent directory {}: {e}",
-                    parent.display()
-                )
-            })?;
+/// Authenticates an incoming local TCP IPC client using the 36-byte FRAU handshake -> 4-byte FRAK ACK.
+async fn authenticate_ipc_client(
+    read_half: &mut tokio::net::tcp::OwnedReadHalf,
+    write_half: &mut tokio::net::tcp::OwnedWriteHalf,
+    token: &[u8; 32],
+    auth_timeout: Duration,
+    peer_addr: std::net::SocketAddr,
+    tag: &str,
+) -> bool {
+    let mut auth_buf = [0u8; IPC_AUTH_PACKET_LEN];
+    let auth_res = timeout(auth_timeout, read_half.read_exact(&mut auth_buf)).await;
+
+    match auth_res {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            eprintln!("[{tag}:AUTH] Error reading handshake from {peer_addr}: {e}");
+            return false;
         }
-
-        let parent_meta = std::fs::symlink_metadata(parent)
-            .map_err(|e| format!("Failed to query parent directory metadata: {e}"))?;
-        if parent_meta.file_type().is_symlink() || (parent_meta.file_attributes() & 0x00000400) != 0
-        {
-            return Err(format!(
-                "Token parent directory {} is a symbolic link or reparse point",
-                parent.display()
-            ));
-        }
-
-        // 2. Query current user SID
-        let (sid_string, token_user_buf) = get_current_user_sid_string()?;
-        let user_sid_ptr = unsafe { *(token_user_buf.as_ptr() as *const *mut std::ffi::c_void) };
-
-        // 3. Protect parent directory with restrictive DACL (D:P(A;OICI;GA;;;<UserSID>))
-        let dir_sddl = to_wide_null(std::ffi::OsStr::new(&format!(
-            "D:P(A;OICI;GA;;;{})",
-            sid_string
-        )));
-        unsafe {
-            let mut dir_sd: *mut std::ffi::c_void = std::ptr::null_mut();
-            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                dir_sddl.as_ptr(),
-                1,
-                &mut dir_sd,
-                std::ptr::null_mut(),
-            ) != 0
-            {
-                let mut dacl_present: i32 = 0;
-                let mut dacl_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-                let mut dacl_defaulted: i32 = 0;
-                if GetSecurityDescriptorDacl(
-                    dir_sd,
-                    &mut dacl_present,
-                    &mut dacl_ptr,
-                    &mut dacl_defaulted,
-                ) != 0
-                    && dacl_present != 0
-                {
-                    let wide_parent = to_wide_null(parent.as_os_str());
-                    const SE_FILE_OBJECT: u32 = 1;
-                    const DACL_SECURITY_INFORMATION: u32 = 0x00000004;
-                    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x80000000;
-                    let _ = SetNamedSecurityInfoW(
-                        wide_parent.as_ptr() as *mut u16,
-                        SE_FILE_OBJECT,
-                        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        dacl_ptr,
-                        std::ptr::null_mut(),
-                    );
-                }
-                LocalFree(dir_sd);
-            }
-        }
-
-        // 4. Verify existing file before removing
-        let exists = verify_safe_to_replace_token_file(token_path, user_sid_ptr)?;
-        if exists {
-            std::fs::remove_file(token_path)
-                .map_err(|e| format!("Failed to remove previous token file: {e}"))?;
-        }
-
-        // 5. Build file SDDL: D:P(A;;GA;;;<UserSID>)
-        let file_sddl = to_wide_null(std::ffi::OsStr::new(&format!(
-            "D:P(A;;GA;;;{})",
-            sid_string
-        )));
-        unsafe {
-            let mut file_sd: *mut std::ffi::c_void = std::ptr::null_mut();
-            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                file_sddl.as_ptr(),
-                1,
-                &mut file_sd,
-                std::ptr::null_mut(),
-            ) == 0
-            {
-                return Err(format!(
-                    "ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {}",
-                    GetLastError()
-                ));
-            }
-
-            let mut sa = SecurityAttributes {
-                n_length: std::mem::size_of::<SecurityAttributes>() as u32,
-                lp_security_descriptor: file_sd,
-                b_inherit_handle: 0,
-            };
-
-            let wide_file_path = to_wide_null(token_path.as_os_str());
-            const GENERIC_READ: u32 = 0x80000000;
-            const GENERIC_WRITE: u32 = 0x40000000;
-            const CREATE_NEW: u32 = 1;
-            const FILE_ATTRIBUTE_NORMAL: u32 = 0x00000080;
-            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
-            const INVALID_HANDLE_VALUE: *mut std::ffi::c_void = -1isize as *mut std::ffi::c_void;
-
-            let handle = CreateFileW(
-                wide_file_path.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                0,
-                &mut sa as *mut _ as *mut std::ffi::c_void,
-                CREATE_NEW,
-                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-                std::ptr::null_mut(),
+        Err(_) => {
+            eprintln!(
+                "[{tag}:AUTH] Handshake timed out after {}s for {peer_addr}",
+                auth_timeout.as_secs_f32()
             );
-
-            LocalFree(file_sd);
-
-            if handle == INVALID_HANDLE_VALUE {
-                return Err(format!(
-                    "CreateFileW failed for {}: {}",
-                    token_path.display(),
-                    GetLastError()
-                ));
-            }
-
-            let mut written: u32 = 0;
-            let write_ok = WriteFile(
-                handle,
-                token.as_ptr(),
-                token.len() as u32,
-                &mut written,
-                std::ptr::null_mut(),
-            );
-
-            if write_ok == 0 || written != token.len() as u32 {
-                let err = GetLastError();
-                CloseHandle(handle);
-                let _ = std::fs::remove_file(token_path);
-                return Err(format!("WriteFile failed for token file: {}", err));
-            }
-
-            FlushFileBuffers(handle);
-            CloseHandle(handle);
+            return false;
         }
-
-        Ok(())
     }
-    #[cfg(not(windows))]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        use std::os::unix::fs::PermissionsExt;
 
-        let parent = token_path
-            .parent()
-            .ok_or_else(|| "Token path has no parent directory".to_string())?;
-        if !parent.exists() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create parent dir: {e}"))?;
-        }
-        let dir_perms = std::fs::Permissions::from_mode(0o700);
-        let _ = std::fs::set_permissions(parent, dir_perms);
-
-        if token_path.exists() {
-            let meta = std::fs::symlink_metadata(token_path)
-                .map_err(|e| format!("Failed to read metadata: {e}"))?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err("Existing token path is symlink or not a regular file".to_string());
-            }
-            std::fs::remove_file(token_path)
-                .map_err(|e| format!("Failed to remove previous token file: {e}"))?;
-        }
-
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(token_path)
-            .map_err(|e| format!("Failed to create secure token file: {e}"))?;
-
-        file.write_all(token)
-            .map_err(|e| format!("Failed to write token: {e}"))?;
-        file.flush()
-            .map_err(|e| format!("Failed to flush token: {e}"))?;
-
-        Ok(())
+    if &auth_buf[0..4] != IPC_AUTH_MAGIC {
+        eprintln!(
+            "[{tag}:AUTH] Invalid handshake magic from {peer_addr}: {:?}",
+            &auth_buf[0..4]
+        );
+        return false;
     }
+
+    let received_token: &[u8; 32] = auth_buf[4..36].try_into().unwrap();
+    if !constant_time_eq_32(received_token, token) {
+        eprintln!("[{tag}:AUTH] Token mismatch from {peer_addr}! Connection rejected.");
+        return false;
+    }
+
+    if let Err(e) = write_half.write_all(IPC_AUTH_ACK).await {
+        eprintln!("[{tag}:AUTH] Error sending FRAK to {peer_addr}: {e}");
+        return false;
+    }
+    if let Err(e) = write_half.flush().await {
+        eprintln!("[{tag}:AUTH] Error flushing FRAK to {peer_addr}: {e}");
+        return false;
+    }
+    true
 }
 
 /// RAII Guard that removes the token file when dropped (ensuring cleanup on shutdown).
@@ -1264,15 +906,21 @@ async fn main() -> Result<()> {
         }
         "host" => {
             let once = args.iter().any(|arg| arg == "--once");
+            let strict_pairing = args.iter().any(|arg| arg == "--strict-pairing");
             println!("============================================================");
-            println!("  FreeRemote Milestone 1: iroh Host Peer                    ");
+            println!("  FreeRemote / DeskPilot Phase 0: iroh Host Peer            ");
             if once {
                 println!("  Mode: Single-session (terminates after client session)    ");
             } else {
                 println!("  Mode: Continuous server (stays open for remote clients)   ");
             }
+            if strict_pairing {
+                println!("  Pairing: Strict allowlist only (no stdin prompt)          ");
+            } else {
+                println!("  Pairing: Allowlist + interactive first-time owner approval");
+            }
             println!("============================================================");
-            run_host(once).await?;
+            run_host(once, strict_pairing).await?;
         }
         "client" => {
             let addr_input = args.get(2).ok_or_else(|| {
@@ -1283,13 +931,81 @@ async fn main() -> Result<()> {
             println!("============================================================");
             run_client(addr_input).await?;
         }
+        "peers" => {
+            run_peers_command(&args[2..])?;
+        }
         other => {
             eprintln!("Unknown command mode: {other}");
-            eprintln!("Valid options: 'demo', 'host [--once]', 'client <addr>'");
+            eprintln!("Valid options: 'demo', 'host [--once] [--strict-pairing]', 'client <addr>', 'peers <list|approve|revoke>'");
             std::process::exit(1);
         }
     }
 
+    Ok(())
+}
+
+fn run_peers_command(args: &[String]) -> Result<()> {
+    let subcmd = args.first().map(|s| s.as_str()).unwrap_or("list");
+    let store_path = pairing::get_authorized_peers_path();
+
+    match subcmd {
+        "list" => {
+            let store = pairing::PeerAllowlistStore::load_from_path(&store_path)
+                .map_err(|e| anyhow!("Failed to load authorized peers: {e}"))?;
+            let peers = store.list();
+            if peers.is_empty() {
+                println!("No authorized peers paired.");
+            } else {
+                println!("Authorized peers ({}):", peers.len());
+                for p in peers {
+                    println!(
+                        "  - {} (label: \"{}\", approved_at: {})",
+                        p.endpoint_id, p.label, p.approved_at_unix
+                    );
+                }
+            }
+        }
+        "approve" => {
+            let id_str = args
+                .get(1)
+                .ok_or_else(|| anyhow!("Usage: peers approve <endpoint-id> [label]"))?;
+            let peer_id = EndpointId::from_str(id_str.trim())
+                .map_err(|e| anyhow!("Invalid EndpointId '{id_str}': {e}"))?;
+            let label = if args.len() > 2 {
+                args[2..].join(" ")
+            } else {
+                "Paired Android Device".to_string()
+            };
+            let mut store = pairing::PeerAllowlistStore::load_from_path(&store_path)
+                .map_err(|e| anyhow!("Failed to load authorized peers: {e}"))?;
+            store
+                .approve(peer_id, label)
+                .map_err(|e| anyhow!("Failed to persist peer approval: {e}"))?;
+            println!("Approved peer EndpointId: {peer_id}");
+        }
+        "revoke" => {
+            let id_str = args
+                .get(1)
+                .ok_or_else(|| anyhow!("Usage: peers revoke <endpoint-id>"))?;
+            let peer_id = EndpointId::from_str(id_str.trim())
+                .map_err(|e| anyhow!("Invalid EndpointId '{id_str}': {e}"))?;
+            let mut store = pairing::PeerAllowlistStore::load_from_path(&store_path)
+                .map_err(|e| anyhow!("Failed to load authorized peers: {e}"))?;
+            let removed = store
+                .revoke(&peer_id)
+                .map_err(|e| anyhow!("Failed to revoke peer: {e}"))?;
+            if removed {
+                println!("Revoked peer EndpointId: {peer_id}");
+            } else {
+                println!("Peer EndpointId not found in allowlist: {peer_id}");
+            }
+        }
+        other => {
+            return Err(anyhow!(
+                "Unknown peers subcommand '{other}'. Use 'list', 'approve <endpoint-id> [label]', or 'revoke <endpoint-id>'."
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1547,9 +1263,48 @@ async fn run_demo() -> Result<()> {
 }
 
 /// Standalone Host peer process: remains open and ready for remote incoming connections
-async fn run_host(single_session: bool) -> Result<()> {
+async fn run_host(single_session: bool, strict_pairing: bool) -> Result<()> {
+    println!("[HOST:INIT] Loading persistent host cryptographic identity...");
+    let identity_path = identity::get_host_identity_path();
+    let (host_secret_key, identity_outcome) =
+        identity::load_or_create_host_identity(&identity_path)
+            .map_err(|e| anyhow!("Failed to load or create persistent host identity: {e}"))?;
+    match &identity_outcome {
+        identity::IdentityLoadOutcome::LoadedExisting => {
+            println!(
+                "[HOST:IDENTITY] Loaded persistent Ed25519 identity from {}",
+                identity_path.display()
+            );
+        }
+        identity::IdentityLoadOutcome::CreatedNew => {
+            println!(
+                "[HOST:IDENTITY] Generated and DPAPI-protected new Ed25519 identity at {}",
+                identity_path.display()
+            );
+        }
+        identity::IdentityLoadOutcome::RecoveredFromCorruption {
+            quarantine_path,
+            reason,
+        } => {
+            eprintln!(
+                "[HOST:IDENTITY:WARN] Corrupted host identity recovered ({reason}); quarantined to {:?} and generated new identity.",
+                quarantine_path
+            );
+        }
+    }
+
+    let peers_path = pairing::get_authorized_peers_path();
+    let initial_peers = pairing::PeerAllowlistStore::load_from_path(&peers_path)
+        .map_err(|e| anyhow!("Failed to load authorized peers allowlist: {e}"))?;
+    println!(
+        "[HOST:PAIRING] Authorized peers allowlist loaded ({} paired device(s)) from {}",
+        initial_peers.list().len(),
+        peers_path.display()
+    );
+
     println!("[HOST:INIT] Initializing Host endpoint...");
     let host_endpoint = Endpoint::builder(presets::N0)
+        .secret_key(host_secret_key)
         .alpns(vec![ALPN.to_vec()])
         .bind()
         .await
@@ -1557,13 +1312,27 @@ async fn run_host(single_session: bool) -> Result<()> {
 
     let host_id: EndpointId = host_endpoint.id();
 
-    // 1. Start local loopback IPC listener on 127.0.0.1:49152 immediately on host startup
+    // 1. Start authenticated local loopback IPC listener on 127.0.0.1:49152 for Capture/Input
+    let capture_token = Arc::new(
+        generate_secure_token()
+            .map_err(|e| anyhow!("Failed to generate capture IPC token: {e}"))?,
+    );
+    let capture_token_path = get_capture_ipc_token_path();
+    create_secure_token_file(&capture_token_path, &capture_token)
+        .map_err(|e| anyhow!("Failed to securely create capture token file: {e}"))?;
+    println!(
+        "[HOST:IPC] Generated 32-byte capture/input session token at {}",
+        capture_token_path.display()
+    );
+    let _capture_token_guard = TokenFileGuard::new(capture_token_path.clone());
+
     let active_stream_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>> = Arc::new(Mutex::new(None));
     let active_ipc_input_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>> = Arc::new(Mutex::new(None));
     let ipc_tx_clone = active_stream_tx.clone();
     let ipc_input_tx_clone = active_ipc_input_tx.clone();
+    let capture_token_clone = capture_token.clone();
     tokio::spawn(async move {
-        run_ipc_server(ipc_tx_clone, ipc_input_tx_clone).await;
+        run_ipc_server(capture_token_clone, ipc_tx_clone, ipc_input_tx_clone).await;
     });
 
     // 2. Start authenticated local loopback IPC listener on 127.0.0.1:49154 for File Transfer
@@ -1574,7 +1343,7 @@ async fn run_host(single_session: bool) -> Result<()> {
     create_secure_token_file(&token_path, &token)
         .map_err(|e| anyhow!("Failed to securely create token file: {e}"))?;
     println!(
-        "[HOST:IPC_FILE] Generated 32-byte session token at {}",
+        "[HOST:IPC_FILE] Generated 32-byte file transfer session token at {}",
         token_path.display()
     );
     let _token_guard = TokenFileGuard::new(token_path.clone());
@@ -1615,7 +1384,7 @@ async fn run_host(single_session: bool) -> Result<()> {
     println!("============================================================");
     println!("  FreeRemote Host Online & Ready for Remote Connection      ");
     println!("============================================================");
-    println!("[HOST:ID] Public Endpoint ID: {host_id}");
+    println!("[HOST:ID] Persistent Endpoint ID: {host_id}");
     println!(
         "[HOST:ADDRS] Direct socket addresses: {}",
         host_addr.addrs.len()
@@ -1671,7 +1440,36 @@ async fn run_host(single_session: bool) -> Result<()> {
 
         let client_peer_id: EndpointId = host_conn.remote_id();
         println!("============================================================");
-        println!("[HOST:AUTH] Peer Authenticated! Client EndpointId: {client_peer_id}");
+        println!("[HOST:AUTH] TLS Peer Identity Verified: {client_peer_id}");
+
+        // Enforce explicit pairing allowlist BEFORE opening Streams 1..5
+        let auth_decision = pairing::authorize_peer_connection(
+            &peers_path,
+            client_peer_id,
+            !strict_pairing,
+            |pid| pairing::prompt_owner_pairing_approval(pid, Duration::from_secs(12)),
+        )
+        .await;
+
+        match auth_decision {
+            Ok(pairing::PeerAuthDecision::AlreadyAuthorized) => {
+                println!("[HOST:PAIRING] Peer is in authorized allowlist. Access granted.");
+            }
+            Ok(pairing::PeerAuthDecision::NewlyPaired) => {
+                println!("[HOST:PAIRING] Owner approved new device [{client_peer_id}]. Persisted to allowlist.");
+            }
+            Ok(pairing::PeerAuthDecision::Rejected) => {
+                eprintln!("[HOST:PAIRING:DENY] Unauthorized peer [{client_peer_id}] rejected before opening streams.");
+                host_conn.close(403u32.into(), b"Peer not authorized");
+                continue;
+            }
+            Err(e) => {
+                eprintln!("[HOST:PAIRING:ERROR] Failed authorization check ({e}); failing closed.");
+                host_conn.close(403u32.into(), b"Authorization store error");
+                continue;
+            }
+        }
+
         println!("============================================================");
         log_transport_path(&host_conn, "[HOST:NET]");
 
@@ -1707,14 +1505,16 @@ async fn run_host(single_session: bool) -> Result<()> {
     Ok(())
 }
 
-/// Continuous local full-duplex TCP IPC listener on 127.0.0.1:49152
+/// Continuous authenticated local full-duplex TCP IPC listener on 127.0.0.1:49152
 /// for Windows Screen Capture app (reads frames) and Input Injection (writes FRIN packets).
 async fn run_ipc_server(
+    token: Arc<[u8; 32]>,
     active_stream_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
     active_ipc_input_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
 ) {
     run_ipc_server_on(
         "127.0.0.1:49152",
+        token,
         active_stream_tx,
         active_ipc_input_tx,
         None,
@@ -1725,15 +1525,36 @@ async fn run_ipc_server(
 /// Generalized loopback IPC listener supporting custom bind address and port notification for testing.
 async fn run_ipc_server_on(
     bind_addr: &str,
+    token: Arc<[u8; 32]>,
     active_stream_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
     active_ipc_input_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
     port_tx: Option<oneshot::Sender<u16>>,
+) {
+    run_ipc_server_custom(
+        bind_addr,
+        token,
+        active_stream_tx,
+        active_ipc_input_tx,
+        port_tx,
+        IPC_AUTH_TIMEOUT,
+    )
+    .await;
+}
+
+/// Configurable capture/input IPC listener requiring FRAU/FRAK authentication before hijacking or forwarding.
+async fn run_ipc_server_custom(
+    bind_addr: &str,
+    token: Arc<[u8; 32]>,
+    active_stream_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+    active_ipc_input_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+    port_tx: Option<oneshot::Sender<u16>>,
+    auth_timeout: Duration,
 ) {
     let listener = match tokio::net::TcpListener::bind(bind_addr).await {
         Ok(l) => {
             if let Ok(local) = l.local_addr() {
                 println!(
-                    "[HOST:IPC] Local loopback IPC server listening on {} (Ready for Windows app)",
+                    "[HOST:IPC] Authenticated loopback IPC server listening on {} (Ready for Windows app)",
                     local
                 );
                 if let Some(tx) = port_tx {
@@ -1764,75 +1585,94 @@ async fn run_ipc_server_on(
         };
 
         let conn_id = CONNECTION_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        println!("[HOST:IPC] Windows Screen Capture application connected from {peer_addr} (conn #{conn_id}).");
+        let token_clone = token.clone();
+        let active_abort_clone = active_abort.clone();
+        let active_conn_id_outer = active_conn_id.clone();
+        let active_stream_tx_outer = active_stream_tx.clone();
+        let active_ipc_input_tx_outer = active_ipc_input_tx.clone();
 
-        // Safe replacement: if an existing client task is running, cancel it
-        let (abort_tx, mut abort_rx_reader) = tokio::sync::broadcast::channel::<()>(1);
-        let mut abort_rx_writer = abort_tx.subscribe();
-        {
-            let mut lock = active_abort.lock().await;
-            if let Some(prev_abort) = lock.take() {
-                let _ = prev_abort.send(());
-            }
-            *lock = Some(abort_tx.clone());
-
-            let mut id_lock = active_conn_id.lock().await;
-            *id_lock = conn_id;
-        }
-
-        // Split socket into read and write halves for full-duplex operation
-        let (mut read_half, mut write_half) = socket.into_split();
-
-        // Setup input channel for forwarding input packets from Android to this Windows client
-        let (ipc_input_tx, mut ipc_input_rx) = mpsc::channel::<Vec<u8>>(128);
-        {
-            let mut lock = active_ipc_input_tx.lock().await;
-            *lock = Some(ipc_input_tx);
-        }
-
-        let stream_tx_clone = active_stream_tx.clone();
-        let active_ipc_input_tx_clone = active_ipc_input_tx.clone();
-        let active_conn_id_clone = active_conn_id.clone();
-        let abort_tx_clone = abort_tx.clone();
-
-        // 1. Writer task: sends input packets (Rust -> Windows)
         tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = abort_rx_writer.recv() => {
-                        break;
-                    }
-                    packet_opt = ipc_input_rx.recv() => {
-                        match packet_opt {
-                            Some(packet) => {
-                                if let Err(e) = write_half.write_all(&packet).await {
-                                    eprintln!("[HOST:IPC] Error writing input packet to Windows TCP: {e}");
-                                    let _ = abort_tx_clone.send(());
+            let (mut read_half, mut write_half) = socket.into_split();
+            if !authenticate_ipc_client(
+                &mut read_half,
+                &mut write_half,
+                &token_clone,
+                auth_timeout,
+                peer_addr,
+                "HOST:IPC",
+            )
+            .await
+            {
+                return;
+            }
+
+            println!(
+                "[HOST:IPC] Windows Screen Capture client #{conn_id} authenticated from {peer_addr}."
+            );
+
+            // Safe replacement ONLY AFTER successful authentication (prevents hijack by unauth processes)
+            let (abort_tx, mut abort_rx_reader) = tokio::sync::broadcast::channel::<()>(1);
+            let mut abort_rx_writer = abort_tx.subscribe();
+            {
+                let mut lock = active_abort_clone.lock().await;
+                if let Some(prev_abort) = lock.take() {
+                    let _ = prev_abort.send(());
+                }
+                *lock = Some(abort_tx.clone());
+
+                let mut id_lock = active_conn_id_outer.lock().await;
+                *id_lock = conn_id;
+            }
+
+            // Setup input channel for forwarding input packets from Android to this Windows client
+            let (ipc_input_tx, mut ipc_input_rx) = mpsc::channel::<Vec<u8>>(128);
+            {
+                let mut lock = active_ipc_input_tx_outer.lock().await;
+                *lock = Some(ipc_input_tx);
+            }
+
+            let stream_tx_clone = active_stream_tx_outer.clone();
+            let active_ipc_input_tx_clone = active_ipc_input_tx_outer.clone();
+            let active_conn_id_clone = active_conn_id_outer.clone();
+            let abort_tx_clone = abort_tx.clone();
+
+            // 1. Writer task: sends input packets (Rust -> Windows)
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = abort_rx_writer.recv() => {
+                            break;
+                        }
+                        packet_opt = ipc_input_rx.recv() => {
+                            match packet_opt {
+                                Some(packet) => {
+                                    if let Err(e) = write_half.write_all(&packet).await {
+                                        eprintln!("[HOST:IPC] Error writing input packet to Windows TCP: {e}");
+                                        let _ = abort_tx_clone.send(());
+                                        break;
+                                    }
+                                    if let Err(e) = write_half.flush().await {
+                                        eprintln!("[HOST:IPC] Error flushing input packet to Windows TCP: {e}");
+                                        let _ = abort_tx_clone.send(());
+                                        break;
+                                    }
+                                }
+                                None => {
                                     break;
                                 }
-                                if let Err(e) = write_half.flush().await {
-                                    eprintln!("[HOST:IPC] Error flushing input packet to Windows TCP: {e}");
-                                    let _ = abort_tx_clone.send(());
-                                    break;
-                                }
-                            }
-                            None => {
-                                break;
                             }
                         }
                     }
                 }
-            }
-        });
+            });
 
-        // 2. Reader task: receives screen frames (Windows -> Rust)
-        tokio::spawn(async move {
+            // 2. Reader task: receives screen frames (Windows -> Rust)
             let mut header_buf = [0u8; 29];
 
             loop {
                 tokio::select! {
                     _ = abort_rx_reader.recv() => {
-                        println!("[HOST:IPC] Replaced by newer Windows capture client connection.");
+                        println!("[HOST:IPC] Replaced by newer authenticated Windows capture client connection.");
                         break;
                     }
                     read_res = read_half.read_exact(&mut header_buf) => {
@@ -2035,45 +1875,16 @@ pub async fn run_file_transfer_ipc_server_with_bridge_custom(
         );
 
         let (mut read_half, mut write_half) = socket.into_split();
-        let mut auth_buf = [0u8; IPC_AUTH_PACKET_LEN];
-        let auth_res = timeout(auth_timeout, read_half.read_exact(&mut auth_buf)).await;
-
-        match auth_res {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => {
-                eprintln!("[HOST:IPC_FILE:AUTH] Error reading handshake from {peer_addr}: {e}");
-                continue;
-            }
-            Err(_) => {
-                eprintln!(
-                    "[HOST:IPC_FILE:AUTH] Handshake timed out after {}s for {peer_addr}",
-                    auth_timeout.as_secs_f32()
-                );
-                continue;
-            }
-        }
-
-        if &auth_buf[0..4] != IPC_AUTH_MAGIC {
-            eprintln!(
-                "[HOST:IPC_FILE:AUTH] Invalid handshake magic from {peer_addr}: {:?}",
-                &auth_buf[0..4]
-            );
-            continue;
-        }
-
-        let received_token: &[u8; 32] = auth_buf[4..36].try_into().unwrap();
-        if !constant_time_eq_32(received_token, &token) {
-            eprintln!("[HOST:IPC_FILE:AUTH] Token mismatch from {peer_addr}! Connection rejected.");
-            continue;
-        }
-
-        // Acknowledge authentication with FRAK
-        if let Err(e) = write_half.write_all(IPC_AUTH_ACK).await {
-            eprintln!("[HOST:IPC_FILE:AUTH] Error sending FRAK to {peer_addr}: {e}");
-            continue;
-        }
-        if let Err(e) = write_half.flush().await {
-            eprintln!("[HOST:IPC_FILE:AUTH] Error flushing FRAK to {peer_addr}: {e}");
+        if !authenticate_ipc_client(
+            &mut read_half,
+            &mut write_half,
+            &token,
+            auth_timeout,
+            peer_addr,
+            "HOST:IPC_FILE",
+        )
+        .await
+        {
             continue;
         }
         println!("[HOST:IPC_FILE:AUTH] Client #{conn_id} authenticated successfully with FRAK.");
@@ -3074,17 +2885,31 @@ mod tests {
         assert_eq!(STREAM4_BEACON.len(), 16);
     }
 
+    async fn authenticate_test_stream(stream: &mut tokio::net::TcpStream, token: &[u8; 32]) {
+        let mut hs = Vec::with_capacity(IPC_AUTH_PACKET_LEN);
+        hs.extend_from_slice(IPC_AUTH_MAGIC);
+        hs.extend_from_slice(&token[..]);
+        stream.write_all(&hs).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut ack = [0u8; 4];
+        stream.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, IPC_AUTH_ACK);
+    }
+
     #[tokio::test]
     async fn test_ipc_server_full_duplex_and_reconnect() {
+        let token = Arc::new(generate_secure_token().unwrap());
         let active_stream_tx = Arc::new(Mutex::new(None));
         let active_ipc_input_tx = Arc::new(Mutex::new(None));
         let (port_tx, port_rx) = oneshot::channel::<u16>();
 
         let stream_tx_clone = active_stream_tx.clone();
         let ipc_input_tx_clone = active_ipc_input_tx.clone();
+        let token_clone = token.clone();
         let server_handle = tokio::spawn(async move {
             run_ipc_server_on(
                 "127.0.0.1:0",
+                token_clone,
                 stream_tx_clone,
                 ipc_input_tx_clone,
                 Some(port_tx),
@@ -3095,10 +2920,11 @@ mod tests {
         let port = port_rx.await.expect("Failed to get ephemeral port");
         let server_addr = format!("127.0.0.1:{}", port);
 
-        // 1. First Windows client connects
+        // 1. First Windows client connects and authenticates
         let mut client1 = tokio::net::TcpStream::connect(&server_addr)
             .await
             .expect("Client 1 connect failed");
+        authenticate_test_stream(&mut client1, &token).await;
 
         // Wait a moment for server to register connection
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -3175,10 +3001,11 @@ mod tests {
             );
         }
 
-        // 6. Client 2 reconnects
+        // 6. Client 2 reconnects and authenticates with same persistent token
         let mut client2 = tokio::net::TcpStream::connect(&server_addr)
             .await
             .expect("Client 2 reconnect failed");
+        authenticate_test_stream(&mut client2, &token).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         {
@@ -3213,16 +3040,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_end_to_end_iroh_stream3_stream4_pipeline() {
-        // 1. Setup IPC server on dynamic port
+        // 1. Setup authenticated IPC server on dynamic port
+        let cap_token = Arc::new(generate_secure_token().unwrap());
         let active_stream_tx = Arc::new(Mutex::new(None));
         let active_ipc_input_tx = Arc::new(Mutex::new(None));
         let (port_tx, port_rx) = oneshot::channel::<u16>();
 
         let stream_tx_clone = active_stream_tx.clone();
         let ipc_input_tx_clone = active_ipc_input_tx.clone();
+        let cap_token_clone = cap_token.clone();
         let server_handle = tokio::spawn(async move {
             run_ipc_server_on(
                 "127.0.0.1:0",
+                cap_token_clone,
                 stream_tx_clone,
                 ipc_input_tx_clone,
                 Some(port_tx),
@@ -3306,8 +3136,9 @@ mod tests {
             s5_recv.read_exact(&mut beacon5).await.unwrap();
             assert_eq!(&beacon5, STREAM5_BEACON);
 
-            // Connect Mock Windows TCP Client to IPC server
+            // Connect Mock Windows TCP Client to authenticated Capture/Input IPC server
             let mut win_client = tokio::net::TcpStream::connect(&ipc_addr).await.unwrap();
+            authenticate_test_stream(&mut win_client, &cap_token).await;
             tokio::time::sleep(Duration::from_millis(50)).await;
 
             // Windows client sends FRFR screen frame
@@ -4076,16 +3907,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_end_to_end_iroh_stream3_stream4_stream5_pipeline() {
-        // 1. Setup Screen & Input IPC on port 49152 (dynamic)
+        // 1. Setup authenticated Screen & Input IPC on port 49152 (dynamic)
+        let cap_token = Arc::new(generate_secure_token().unwrap());
         let active_stream_tx = Arc::new(Mutex::new(None));
         let active_ipc_input_tx = Arc::new(Mutex::new(None));
         let (port1_tx, port1_rx) = oneshot::channel::<u16>();
 
         let stream_tx_clone = active_stream_tx.clone();
         let ipc_input_tx_clone = active_ipc_input_tx.clone();
+        let cap_token_clone = cap_token.clone();
         let server1_handle = tokio::spawn(async move {
             run_ipc_server_on(
                 "127.0.0.1:0",
+                cap_token_clone,
                 stream_tx_clone,
                 ipc_input_tx_clone,
                 Some(port1_tx),
@@ -4192,8 +4026,9 @@ mod tests {
             s5_recv.read_exact(&mut beacon5).await.unwrap();
             assert_eq!(&beacon5, STREAM5_BEACON);
 
-            // Connect Windows Screen/Input client to port1
+            // Connect Windows Screen/Input client to port1 and authenticate
             let mut win_screen_client = tokio::net::TcpStream::connect(&addr1).await.unwrap();
+            authenticate_test_stream(&mut win_screen_client, &cap_token).await;
             tokio::time::sleep(Duration::from_millis(50)).await;
 
             // Connect Windows File Transfer client to port2 and authenticate
@@ -4693,5 +4528,394 @@ mod tests {
 
         // Bridge buffer must be cleared to prevent memory leaks
         assert_eq!(bridge.len().await, 0);
+    }
+
+    #[tokio::test]
+    async fn test_ipc_capture_server_auth_rejects_bad_token_and_prevents_hijack() {
+        let token = Arc::new(generate_secure_token().unwrap());
+        let active_stream_tx = Arc::new(Mutex::new(None));
+        let active_ipc_input_tx = Arc::new(Mutex::new(None));
+        let (port_tx, port_rx) = oneshot::channel::<u16>();
+
+        let token_clone = token.clone();
+        let stream_tx_clone = active_stream_tx.clone();
+        let ipc_input_tx_clone = active_ipc_input_tx.clone();
+        let server_handle = tokio::spawn(async move {
+            run_ipc_server_custom(
+                "127.0.0.1:0",
+                token_clone,
+                stream_tx_clone,
+                ipc_input_tx_clone,
+                Some(port_tx),
+                Duration::from_millis(200),
+            )
+            .await;
+        });
+
+        let port = port_rx.await.expect("Port");
+        let addr = format!("127.0.0.1:{}", port);
+
+        // 1. Legitimate client connects and authenticates
+        let mut legit = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        authenticate_test_stream(&mut legit, &token).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(4);
+        {
+            let mut lock = active_stream_tx.lock().await;
+            *lock = Some(frame_tx);
+        }
+
+        // 2. Rogue local client sends wrong token -> must be rejected AND must NOT drop legit client
+        let mut bad_token = *token;
+        bad_token[0] ^= 0xFF;
+        let mut attacker1 = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let mut hs_bad = Vec::with_capacity(IPC_AUTH_PACKET_LEN);
+        hs_bad.extend_from_slice(IPC_AUTH_MAGIC);
+        hs_bad.extend_from_slice(&bad_token);
+        attacker1.write_all(&hs_bad).await.unwrap();
+        let mut ack = [0u8; 4];
+        assert!(attacker1.read_exact(&mut ack).await.is_err());
+
+        // 3. Rogue local client sends wrong magic -> must be rejected
+        let mut attacker2 = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let mut hs_magic = Vec::with_capacity(IPC_AUTH_PACKET_LEN);
+        hs_magic.extend_from_slice(b"EVIL");
+        hs_magic.extend_from_slice(&token[..]);
+        attacker2.write_all(&hs_magic).await.unwrap();
+        assert!(attacker2.read_exact(&mut ack).await.is_err());
+
+        // 4. Rogue local client stalls auth -> times out after 200ms without dropping legit client
+        let mut attacker3 = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        attacker3.write_all(b"FRAU123").await.unwrap();
+        assert!(attacker3.read_exact(&mut ack).await.is_err());
+
+        // 5. Verify legitimate client connection is STILL active and can send FRFR frames
+        let mut frame = vec![0u8; 29 + 4];
+        frame[0..4].copy_from_slice(b"FRFR");
+        frame[4..12].copy_from_slice(&1u64.to_be_bytes());
+        frame[25..29].copy_from_slice(&4u32.to_be_bytes());
+        frame[29..33].copy_from_slice(&[1, 2, 3, 4]);
+        legit.write_all(&frame).await.unwrap();
+        legit.flush().await.unwrap();
+
+        let received = timeout(Duration::from_secs(1), frame_rx.recv())
+            .await
+            .expect("Legit frame timeout")
+            .expect("Legit channel closed");
+        assert_eq!(received, frame);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_end_to_end_unpaired_peer_rejected_before_streams() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("freeremote_e2e_pair_{nanos}"));
+        let id_path = temp_dir.join("host_identity.dpapi");
+        let peers_path = temp_dir.join("authorized_peers.dpapi");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        let (host_key, _) = identity::load_or_create_host_identity(&id_path).unwrap();
+        let expected_host_id = host_key.public();
+
+        let host_endpoint = Endpoint::builder(presets::N0)
+            .secret_key(host_key)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let host_addr = host_endpoint.addr();
+
+        let client_endpoint = Endpoint::builder(presets::N0)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let client_id = client_endpoint.id();
+
+        // 1. Unpaired client connects in strict mode -> must be closed before streams open
+        let peers_path_clone = peers_path.clone();
+        let host_task_reject = {
+            let host_ep = host_endpoint.clone();
+            tokio::spawn(async move {
+                let inc = host_ep.accept().await.unwrap();
+                let conn = inc.await.unwrap();
+                let decision = pairing::authorize_peer_connection(
+                    &peers_path_clone,
+                    conn.remote_id(),
+                    false,
+                    |_| async { false },
+                )
+                .await
+                .unwrap();
+                assert_eq!(decision, pairing::PeerAuthDecision::Rejected);
+                conn.close(403u32.into(), b"Peer not authorized");
+            })
+        };
+
+        let conn1 = client_endpoint
+            .connect(host_addr.clone(), ALPN)
+            .await
+            .unwrap();
+        assert_eq!(conn1.remote_id(), expected_host_id);
+        let bi_res = timeout(Duration::from_secs(2), conn1.accept_bi()).await;
+        // Connection must close (Err) without ever opening Stream 3/4/5
+        assert!(
+            !matches!(bi_res, Ok(Ok(_))),
+            "Unauthorized peer must never receive host streams"
+        );
+        host_task_reject.await.unwrap();
+
+        // 2. Explicitly approve client and verify restart stability + access granted
+        {
+            let mut store = pairing::PeerAllowlistStore::load_from_path(&peers_path).unwrap();
+            store.approve(client_id, "Test Android").unwrap();
+        }
+        let host_task_allow = {
+            let host_ep = host_endpoint.clone();
+            let peers_path_inner = peers_path.clone();
+            tokio::spawn(async move {
+                let inc = host_ep.accept().await.unwrap();
+                let conn = inc.await.unwrap();
+                let decision = pairing::authorize_peer_connection(
+                    &peers_path_inner,
+                    conn.remote_id(),
+                    false,
+                    |_| async { false },
+                )
+                .await
+                .unwrap();
+                assert_eq!(decision, pairing::PeerAuthDecision::AlreadyAuthorized);
+                let (mut send, _recv) = conn.open_bi().await.unwrap();
+                send.write_all(b"AUTHORIZED_OK").await.unwrap();
+                send.finish().unwrap();
+                let _ = timeout(Duration::from_secs(1), conn.closed()).await;
+            })
+        };
+
+        let conn2 = client_endpoint.connect(host_addr, ALPN).await.unwrap();
+        let (_c_send, mut c_recv) = conn2.accept_bi().await.unwrap();
+        let data = c_recv.read_to_end(64).await.unwrap();
+        assert_eq!(&data, b"AUTHORIZED_OK");
+        conn2.close(0u32.into(), b"done");
+        host_task_allow.await.unwrap();
+
+        client_endpoint.close().await;
+        host_endpoint.close().await;
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_full_pairing_lifecycle_with_persistent_identity_and_revocation() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("freeremote_lifecycle_{nanos}"));
+        let id_path = temp_dir.join("host_identity.dpapi");
+        let peers_path = temp_dir.join("authorized_peers.dpapi");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        // Client with persistent identity simulating Android peer
+        let client_ep = Endpoint::builder(presets::N0)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let client_id = client_ep.id();
+
+        // Step 1: Start Host #1 with persistent identity
+        let (host_key_1, outcome_1) = identity::load_or_create_host_identity(&id_path).unwrap();
+        assert_eq!(outcome_1, identity::IdentityLoadOutcome::CreatedNew);
+        let host_ep_1 = Endpoint::builder(presets::N0)
+            .secret_key(host_key_1)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let host_id_1 = host_ep_1.id();
+        let host_addr_1 = host_ep_1.addr();
+
+        // Step 2 & 3: Unknown peer connects -> denied before any stream opens
+        let peers_p1 = peers_path.clone();
+        let h1_reject = {
+            let ep = host_ep_1.clone();
+            tokio::spawn(async move {
+                let conn = ep.accept().await.unwrap().await.unwrap();
+                let dec = pairing::authorize_peer_connection(
+                    &peers_p1,
+                    conn.remote_id(),
+                    false,
+                    |_| async { false },
+                )
+                .await
+                .unwrap();
+                assert_eq!(dec, pairing::PeerAuthDecision::Rejected);
+                conn.close(403u32.into(), b"Peer not authorized");
+            })
+        };
+        let c_conn_1 = client_ep.connect(host_addr_1.clone(), ALPN).await.unwrap();
+        assert_eq!(c_conn_1.remote_id(), host_id_1);
+        let stream_res = timeout(Duration::from_secs(2), c_conn_1.accept_bi()).await;
+        assert!(!matches!(stream_res, Ok(Ok(_))));
+        h1_reject.await.unwrap();
+
+        // Step 4 & 5: Approve peer explicitly via interactive callback & verify access
+        let peers_p2 = peers_path.clone();
+        let h1_approve = {
+            let ep = host_ep_1.clone();
+            tokio::spawn(async move {
+                let conn = ep.accept().await.unwrap().await.unwrap();
+                let dec = pairing::authorize_peer_connection(
+                    &peers_p2,
+                    conn.remote_id(),
+                    true,
+                    |_| async { true },
+                )
+                .await
+                .unwrap();
+                assert_eq!(dec, pairing::PeerAuthDecision::NewlyPaired);
+                let (mut s, _r) = conn.open_bi().await.unwrap();
+                s.write_all(b"PAIRED_SESSION_1").await.unwrap();
+                s.finish().unwrap();
+                let _ = timeout(Duration::from_secs(1), conn.closed()).await;
+            })
+        };
+        let c_conn_2 = client_ep.connect(host_addr_1, ALPN).await.unwrap();
+        let (_cs2, mut cr2) = c_conn_2.accept_bi().await.unwrap();
+        assert_eq!(cr2.read_to_end(64).await.unwrap(), b"PAIRED_SESSION_1");
+        c_conn_2.close(0u32.into(), b"ok");
+        h1_approve.await.unwrap();
+        host_ep_1.close().await;
+
+        // Step 6 & 7: Restart Host #2 from disk -> EndpointId unchanged & peer still authorized
+        let (host_key_2, outcome_2) = identity::load_or_create_host_identity(&id_path).unwrap();
+        assert_eq!(outcome_2, identity::IdentityLoadOutcome::LoadedExisting);
+        let host_ep_2 = Endpoint::builder(presets::N0)
+            .secret_key(host_key_2)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        assert_eq!(
+            host_ep_2.id(),
+            host_id_1,
+            "Restarted Host EndpointId must match"
+        );
+        let host_addr_2 = host_ep_2.addr();
+
+        let peers_p3 = peers_path.clone();
+        let h2_allow = {
+            let ep = host_ep_2.clone();
+            tokio::spawn(async move {
+                let conn = ep.accept().await.unwrap().await.unwrap();
+                let dec = pairing::authorize_peer_connection(
+                    &peers_p3,
+                    conn.remote_id(),
+                    false,
+                    |_| async { false },
+                )
+                .await
+                .unwrap();
+                assert_eq!(dec, pairing::PeerAuthDecision::AlreadyAuthorized);
+                let (mut s, _r) = conn.open_bi().await.unwrap();
+                s.write_all(b"RESTART_PERSISTED_OK").await.unwrap();
+                s.finish().unwrap();
+                let _ = timeout(Duration::from_secs(1), conn.closed()).await;
+            })
+        };
+        let c_conn_3 = client_ep.connect(host_addr_2.clone(), ALPN).await.unwrap();
+        assert_eq!(c_conn_3.remote_id(), host_id_1);
+        let (_cs3, mut cr3) = c_conn_3.accept_bi().await.unwrap();
+        assert_eq!(cr3.read_to_end(64).await.unwrap(), b"RESTART_PERSISTED_OK");
+        c_conn_3.close(0u32.into(), b"ok");
+        h2_allow.await.unwrap();
+
+        // Step 8 & 9: Revoke peer -> next connection denied before streams open
+        {
+            let mut store = pairing::PeerAllowlistStore::load_from_path(&peers_path).unwrap();
+            assert!(store.revoke(&client_id).unwrap());
+        }
+        let peers_p4 = peers_path.clone();
+        let h2_revoked = {
+            let ep = host_ep_2.clone();
+            tokio::spawn(async move {
+                let conn = ep.accept().await.unwrap().await.unwrap();
+                let dec = pairing::authorize_peer_connection(
+                    &peers_p4,
+                    conn.remote_id(),
+                    false,
+                    |_| async { false },
+                )
+                .await
+                .unwrap();
+                assert_eq!(dec, pairing::PeerAuthDecision::Rejected);
+                conn.close(403u32.into(), b"Peer revoked");
+            })
+        };
+        let c_conn_4 = client_ep.connect(host_addr_2, ALPN).await.unwrap();
+        let revoked_res = timeout(Duration::from_secs(2), c_conn_4.accept_bi()).await;
+        assert!(!matches!(revoked_res, Ok(Ok(_))));
+        h2_revoked.await.unwrap();
+
+        client_ep.close().await;
+        host_ep_2.close().await;
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_ipc_capture_competing_authenticated_clients_clean_handoff() {
+        let token = Arc::new(generate_secure_token().unwrap());
+        let active_stream_tx = Arc::new(Mutex::new(None));
+        let active_ipc_input_tx = Arc::new(Mutex::new(None));
+        let (port_tx, port_rx) = oneshot::channel::<u16>();
+
+        let token_clone = token.clone();
+        let stream_tx_clone = active_stream_tx.clone();
+        let ipc_input_tx_clone = active_ipc_input_tx.clone();
+        let server_handle = tokio::spawn(async move {
+            run_ipc_server_on(
+                "127.0.0.1:0",
+                token_clone,
+                stream_tx_clone,
+                ipc_input_tx_clone,
+                Some(port_tx),
+            )
+            .await;
+        });
+
+        let port = port_rx.await.unwrap();
+        let addr = format!("127.0.0.1:{}", port);
+
+        // Client 1 authenticates
+        let mut client1 = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        authenticate_test_stream(&mut client1, &token).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Client 2 authenticates with valid token -> must cleanly replace Client 1
+        let mut client2 = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        authenticate_test_stream(&mut client2, &token).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Client 1's read half must see EOF because server aborted its writer/reader
+        let mut eof_buf = [0u8; 4];
+        let c1_read = timeout(Duration::from_secs(1), client1.read(&mut eof_buf)).await;
+        assert!(matches!(c1_read, Ok(Ok(0)) | Ok(Err(_))));
+
+        // Client 2 receives new FRIN input packets cleanly
+        let frin = build_test_packet(1, 1000, 3, &[1, 3]);
+        {
+            let lock = active_ipc_input_tx.lock().await;
+            lock.as_ref().unwrap().send(frin.clone()).await.unwrap();
+        }
+        let mut c2_buf = vec![0u8; frin.len()];
+        client2.read_exact(&mut c2_buf).await.unwrap();
+        assert_eq!(c2_buf, frin);
+
+        server_handle.abort();
     }
 }

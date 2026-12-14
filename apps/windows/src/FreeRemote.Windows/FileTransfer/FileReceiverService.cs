@@ -121,7 +121,11 @@ public class FileReceiverService : IDisposable
 {
     private readonly Func<byte[], Task<bool>> _sendPacketAsync;
     private readonly ConcurrentDictionary<ulong, ReceivingTransferState> _activeTransfers = new();
+    private readonly object _offerGate = new();
+    private readonly SemaphoreSlim _processingLock = new(1, 1);
+    private readonly System.Threading.Timer _watchdogTimer;
     private string _destinationDirectory;
+    private bool _disposed;
 
     public string DestinationDirectory
     {
@@ -130,6 +134,8 @@ public class FileReceiverService : IDisposable
     }
 
     public bool AutoAcceptOffers { get; set; } = false;
+    public TimeSpan PendingOfferTimeout { get; set; } = TimeSpan.FromSeconds(30);
+    public TimeSpan TransferInactivityTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
     public event Action<string>? OnLog;
     public event Action<FileTransferOfferEventArgs>? OnTransferOffered;
@@ -143,6 +149,11 @@ public class FileReceiverService : IDisposable
         _destinationDirectory = !string.IsNullOrWhiteSpace(defaultDestinationDirectory)
             ? defaultDestinationDirectory
             : GetDefaultDownloadsDirectory();
+        _watchdogTimer = new System.Threading.Timer(
+            _ => _ = EnforceTimeoutsAsync(),
+            null,
+            dueTime: TimeSpan.FromSeconds(2),
+            period: TimeSpan.FromSeconds(2));
     }
 
     public FileReceiverService(FileTransferIpcClient ipcClient, string? defaultDestinationDirectory = null)
@@ -193,29 +204,48 @@ public class FileReceiverService : IDisposable
             return;
         }
 
-        ReadOnlyMemory<byte> payload = packet.AsMemory(FileTransferProtocol.HeaderSize, (int)header.PayloadLength);
-
-        switch (header.Type)
+        long expectedPacketLength = (long)FileTransferProtocol.HeaderSize + header.PayloadLength;
+        if (packet.Length != expectedPacketLength)
         {
-            case FileTransferProtocol.PacketType.Offer:
-                await HandleOfferAsync(header, payload);
-                break;
+            OnLog?.Invoke($"[RECEIVER:WARN] Dropping malformed or truncated FRFT packet (expected {expectedPacketLength} bytes, got {packet.Length}).");
+            return;
+        }
 
-            case FileTransferProtocol.PacketType.Data:
-                await HandleDataAsync(header, payload);
-                break;
+        if (_disposed) return;
 
-            case FileTransferProtocol.PacketType.Eof:
-                await HandleEofAsync(header, payload);
-                break;
+        await _processingLock.WaitAsync();
+        try
+        {
+            if (_disposed) return;
 
-            case FileTransferProtocol.PacketType.Cancel:
-                await HandleCancelAsync(header, payload);
-                break;
+            ReadOnlyMemory<byte> payload = packet.AsMemory(FileTransferProtocol.HeaderSize, (int)header.PayloadLength);
 
-            default:
-                OnLog?.Invoke($"[RECEIVER:WARN] Unexpected packet type {header.Type} received on incoming receiving pipeline.");
-                break;
+            switch (header.Type)
+            {
+                case FileTransferProtocol.PacketType.Offer:
+                    await HandleOfferAsync(header, payload);
+                    break;
+
+                case FileTransferProtocol.PacketType.Data:
+                    await HandleDataAsync(header, payload);
+                    break;
+
+                case FileTransferProtocol.PacketType.Eof:
+                    await HandleEofAsync(header, payload);
+                    break;
+
+                case FileTransferProtocol.PacketType.Cancel:
+                    await HandleCancelAsync(header, payload);
+                    break;
+
+                default:
+                    OnLog?.Invoke($"[RECEIVER:WARN] Unexpected packet type {header.Type} received on incoming receiving pipeline.");
+                    break;
+            }
+        }
+        finally
+        {
+            _processingLock.Release();
         }
     }
 
@@ -261,10 +291,15 @@ public class FileReceiverService : IDisposable
             return;
         }
 
-        // 5. Transfer ID uniqueness: duplicate check
-        if (_activeTransfers.ContainsKey(header.TransferId))
+        // 5. Concurrent offer / transfer gate (prevents overwriting single pending/active UI slot)
+        bool busy;
+        lock (_offerGate)
         {
-            OnLog?.Invoke($"[RECEIVER:REJECT] TransferId {header.TransferId:x16} is already active.");
+            busy = !_activeTransfers.IsEmpty;
+        }
+        if (busy)
+        {
+            OnLog?.Invoke($"[RECEIVER:REJECT] TransferId {header.TransferId:x16} rejected: another transfer or pending offer is already active.");
             await SendResponseAsync(header.TransferId, FileTransferProtocol.ResponseStatus.BusyTransferInProgress);
             return;
         }
@@ -312,7 +347,12 @@ public class FileReceiverService : IDisposable
             IsUserApproved = false
         };
 
-        if (!_activeTransfers.TryAdd(header.TransferId, state))
+        bool added;
+        lock (_offerGate)
+        {
+            added = _activeTransfers.IsEmpty && _activeTransfers.TryAdd(header.TransferId, state);
+        }
+        if (!added)
         {
             await SendResponseAsync(header.TransferId, FileTransferProtocol.ResponseStatus.BusyTransferInProgress);
             return;
@@ -332,7 +372,7 @@ public class FileReceiverService : IDisposable
 
         if (AutoAcceptOffers)
         {
-            await AcceptOfferAsync(header.TransferId, targetDir);
+            await AcceptOfferCoreAsync(header.TransferId, targetDir);
         }
     }
 
@@ -341,6 +381,21 @@ public class FileReceiverService : IDisposable
     /// and replies with FRFT_RESPONSE(Accepted).
     /// </summary>
     public async Task<bool> AcceptOfferAsync(ulong transferId, string? destinationDirectory = null)
+    {
+        if (_disposed) return false;
+        await _processingLock.WaitAsync();
+        try
+        {
+            if (_disposed) return false;
+            return await AcceptOfferCoreAsync(transferId, destinationDirectory);
+        }
+        finally
+        {
+            _processingLock.Release();
+        }
+    }
+
+    private async Task<bool> AcceptOfferCoreAsync(ulong transferId, string? destinationDirectory = null)
     {
         if (!_activeTransfers.TryGetValue(transferId, out var state))
         {
@@ -419,6 +474,7 @@ public class FileReceiverService : IDisposable
         state.Hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         state.NextExpectedChunkIndex = 0;
         state.TotalBytesReceived = 0;
+        state.LastActivity = DateTimeOffset.UtcNow;
         state.IsUserApproved = true;
 
         OnLog?.Invoke($"[RECEIVER:ACCEPTED] Transfer {transferId:x16} accepted. Writing temporary file to: {tempFullPath}");
@@ -431,14 +487,23 @@ public class FileReceiverService : IDisposable
     /// </summary>
     public async Task<bool> RejectOfferAsync(ulong transferId)
     {
-        if (_activeTransfers.TryRemove(transferId, out var state))
+        if (_disposed) return false;
+        await _processingLock.WaitAsync();
+        try
         {
-            OnLog?.Invoke($"[RECEIVER:REJECTED] Transfer {transferId:x16} rejected by user.");
-            await SendResponseAsync(transferId, FileTransferProtocol.ResponseStatus.RejectedByUser);
-            state.Dispose();
-            return true;
+            if (_activeTransfers.TryRemove(transferId, out var state))
+            {
+                OnLog?.Invoke($"[RECEIVER:REJECTED] Transfer {transferId:x16} rejected by user.");
+                await SendResponseAsync(transferId, FileTransferProtocol.ResponseStatus.RejectedByUser);
+                state.Dispose();
+                return true;
+            }
+            return false;
         }
-        return false;
+        finally
+        {
+            _processingLock.Release();
+        }
     }
 
     private async Task HandleDataAsync(FileTransferProtocol.Header header, ReadOnlyMemory<byte> payload)
@@ -730,21 +795,43 @@ public class FileReceiverService : IDisposable
     /// </summary>
     public async Task<bool> CancelTransferAsync(ulong transferId, FileTransferProtocol.CancelReason reason = FileTransferProtocol.CancelReason.UserCancelled)
     {
-        if (_activeTransfers.TryRemove(transferId, out var state))
+        if (_disposed) return false;
+        await _processingLock.WaitAsync();
+        try
         {
-            OnLog?.Invoke($"[RECEIVER:CANCEL] Cancelling TransferId {transferId:x16} ({reason}).");
-            await SendCancelAsync(transferId, reason);
-            state.Dispose();
-            OnTransferFailed?.Invoke(new FileTransferFailedEventArgs(transferId, state.SanitizedFileName, $"Transfer cancelled: {reason}"));
-            return true;
+            if (_activeTransfers.TryRemove(transferId, out var state))
+            {
+                OnLog?.Invoke($"[RECEIVER:CANCEL] Cancelling TransferId {transferId:x16} ({reason}).");
+                await SendCancelAsync(transferId, reason);
+                state.Dispose();
+                OnTransferFailed?.Invoke(new FileTransferFailedEventArgs(transferId, state.SanitizedFileName, $"Transfer cancelled: {reason}"));
+                return true;
+            }
+            return false;
         }
-        return false;
+        finally
+        {
+            _processingLock.Release();
+        }
     }
 
     /// <summary>
     /// Cleans up all active transfers on IPC disconnect or shutdown.
     /// </summary>
     public void CancelAllTransfers(FileTransferProtocol.CancelReason reason)
+    {
+        _processingLock.Wait();
+        try
+        {
+            CancelAllTransfersCore(reason);
+        }
+        finally
+        {
+            _processingLock.Release();
+        }
+    }
+
+    private void CancelAllTransfersCore(FileTransferProtocol.CancelReason reason)
     {
         foreach (var kvp in _activeTransfers)
         {
@@ -757,6 +844,62 @@ public class FileReceiverService : IDisposable
                     $"Transfer aborted ({reason})."
                 ));
             }
+        }
+    }
+
+    /// <summary>
+    /// Enforces bounded pending-offer and active-transfer inactivity timeouts.
+    /// Returns the number of expired transfers cleaned up.
+    /// </summary>
+    public async Task<int> EnforceTimeoutsAsync(DateTimeOffset? nowOverride = null)
+    {
+        if (_disposed || _activeTransfers.IsEmpty)
+            return 0;
+
+        await _processingLock.WaitAsync();
+        try
+        {
+            if (_disposed || _activeTransfers.IsEmpty)
+                return 0;
+
+            DateTimeOffset now = nowOverride ?? DateTimeOffset.UtcNow;
+            int expiredCount = 0;
+
+            foreach (var kvp in _activeTransfers)
+            {
+                var state = kvp.Value;
+                bool isOfferExpired = !state.IsUserApproved && (now - state.StartTime) > PendingOfferTimeout;
+                bool isTransferStalled = state.IsUserApproved && !state.IsCompleted && (now - state.LastActivity) > TransferInactivityTimeout;
+
+                if (!isOfferExpired && !isTransferStalled)
+                    continue;
+
+                if (_activeTransfers.TryRemove(kvp.Key, out var removed))
+                {
+                    expiredCount++;
+                    string timeoutKind = isOfferExpired ? "Pending offer approval timed out" : "Transfer inactivity timed out";
+                    OnLog?.Invoke($"[RECEIVER:TIMEOUT] {timeoutKind} for TransferId {kvp.Key:x16}. Sending Cancel and cleaning up.");
+
+                    try
+                    {
+                        await SendCancelAsync(kvp.Key, FileTransferProtocol.CancelReason.Timeout);
+                    }
+                    catch { }
+
+                    removed.Dispose();
+                    OnTransferFailed?.Invoke(new FileTransferFailedEventArgs(
+                        kvp.Key,
+                        removed.SanitizedFileName,
+                        timeoutKind
+                    ));
+                }
+            }
+
+            return expiredCount;
+        }
+        finally
+        {
+            _processingLock.Release();
         }
     }
 
@@ -786,7 +929,19 @@ public class FileReceiverService : IDisposable
 
     public void Dispose()
     {
-        CancelAllTransfers(FileTransferProtocol.CancelReason.UserCancelled);
+        if (_disposed) return;
+        _disposed = true;
+        try { _watchdogTimer.Dispose(); } catch { }
+        _processingLock.Wait();
+        try
+        {
+            CancelAllTransfersCore(FileTransferProtocol.CancelReason.UserCancelled);
+        }
+        finally
+        {
+            _processingLock.Release();
+            _processingLock.Dispose();
+        }
         GC.SuppressFinalize(this);
     }
 }

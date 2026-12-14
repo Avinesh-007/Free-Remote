@@ -5,6 +5,8 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Tasks;
 using FreeRemote.Windows.FileTransfer;
+using FreeRemote.Windows.Input;
+using FreeRemote.Windows.Network;
 
 namespace FreeRemote.Windows.Tests;
 
@@ -76,6 +78,7 @@ public static class FileReceiverTests
             AssertEqual(transferId, offeredArgs!.TransferId, "TransferId match");
             AssertEqual("document.pdf", offeredArgs.SanitizedFileName, "Sanitized filename match");
             AssertEqual(fileSize, offeredArgs.FileSize, "FileSize match");
+            AssertEqual(0, Directory.GetFiles(testDir).Length, "No temp or target files may exist on disk before explicit user acceptance");
 
             // Accept offer
             bool accepted = service.AcceptOfferAsync(transferId).GetAwaiter().GetResult();
@@ -804,6 +807,294 @@ public static class FileReceiverTests
             client.Dispose();
             listener.Stop();
             try { Directory.Delete(tokenDir, recursive: true); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// Regression SEC-3A-01: Concurrent offer with a different TransferId must be rejected with
+    /// BusyTransferInProgress while preserving the pending/active transfer state.
+    /// </summary>
+    public static void TestConcurrentOfferRejectedWithoutOverwritingPendingOrActiveState()
+    {
+        var (service, sentPackets, testDir) = CreateTestContext();
+        try
+        {
+            ulong firstId = 3101;
+            ulong secondId = 3102;
+            byte[] content = Encoding.UTF8.GetBytes("First transfer payload");
+            byte[] sha256 = SHA256.HashData(content);
+
+            int offeredCount = 0;
+            service.OnTransferOffered += _ => offeredCount++;
+
+            // 1. First Offer arrives and stays pending user acceptance
+            service.ProcessPacketAsync(FileTransferProtocol.SerializeOffer(
+                firstId, (ulong)content.Length, FileTransferProtocol.TransferDirection.ClientToHost, sha256, "first.txt")).GetAwaiter().GetResult();
+
+            // 2. Second Offer with DIFFERENT TransferId arrives while first is pending
+            service.ProcessPacketAsync(FileTransferProtocol.SerializeOffer(
+                secondId, 128, FileTransferProtocol.TransferDirection.ClientToHost, new byte[32], "second.txt")).GetAwaiter().GetResult();
+
+            AssertEqual(1, offeredCount, "Second concurrent Offer must not overwrite UI pending offer");
+            AssertEqual(1, sentPackets.Count, "Second Offer must immediately elicit BusyTransferInProgress");
+            Assert(FileTransferProtocol.TryParseHeader(sentPackets[0], out var respHdr), "Parse response header");
+            AssertEqual(secondId, respHdr.TransferId, "Response targets second Offer ID");
+            Assert(FileTransferProtocol.TryParseResponse(sentPackets[0].AsSpan(FileTransferProtocol.HeaderSize), out var resp), "Parse response");
+            AssertEqual(FileTransferProtocol.ResponseStatus.BusyTransferInProgress, resp.Status, "Second Offer status is BusyTransferInProgress");
+
+            // 3. First Offer can still be accepted; third Offer arriving during active transfer is also rejected
+            Assert(service.AcceptOfferAsync(firstId).GetAwaiter().GetResult(), "First Offer must still be acceptable");
+            sentPackets.Clear();
+            service.ProcessPacketAsync(FileTransferProtocol.SerializeOffer(
+                3103, 64, FileTransferProtocol.TransferDirection.ClientToHost, new byte[32], "third.txt")).GetAwaiter().GetResult();
+
+            AssertEqual(1, sentPackets.Count, "Third Offer rejected while first is active");
+            Assert(FileTransferProtocol.TryParseResponse(sentPackets[0].AsSpan(FileTransferProtocol.HeaderSize), out var resp3), "Parse response 3");
+            AssertEqual(FileTransferProtocol.ResponseStatus.BusyTransferInProgress, resp3.Status, "Active transfer rejects new offers");
+
+            // 4. First transfer completes cleanly
+            sentPackets.Clear();
+            service.ProcessPacketAsync(FileTransferProtocol.SerializeData(firstId, 0, 0, content)).GetAwaiter().GetResult();
+            service.ProcessPacketAsync(FileTransferProtocol.SerializeEof(firstId, 1, sha256)).GetAwaiter().GetResult();
+            Assert(File.Exists(Path.Combine(testDir, "first.txt")), "First file completed cleanly");
+        }
+        finally
+        {
+            CleanupTestContext(service, testDir);
+        }
+    }
+
+    /// <summary>
+    /// Regression SEC-3A-02: Truncated or trailing-byte malformed packet buffers must be dropped safely
+    /// without throwing ArgumentOutOfRangeException or corrupting active transfers.
+    /// </summary>
+    public static void TestTruncatedAndTrailingPacketBufferSafeRejection()
+    {
+        var (service, sentPackets, testDir) = CreateTestContext();
+        try
+        {
+            // 1. Header claims PayloadLength = 1000, buffer is only 27 bytes (truncated)
+            byte[] headerOnly = FileTransferProtocol.SerializeHeader(9901, FileTransferProtocol.PacketType.Offer, 1000);
+            service.ProcessPacketAsync(headerOnly).GetAwaiter().GetResult();
+
+            // 2. Header claims PayloadLength = 500, buffer has 100 bytes (partially truncated)
+            byte[] partialBuf = new byte[100];
+            FileTransferProtocol.SerializeHeader(9902, FileTransferProtocol.PacketType.Data, 500).CopyTo(partialBuf, 0);
+            service.ProcessPacketAsync(partialBuf).GetAwaiter().GetResult();
+
+            // 3. Trailing garbage bytes beyond declared payload length
+            byte[] validCancel = FileTransferProtocol.SerializeCancel(9903, FileTransferProtocol.CancelReason.UserCancelled);
+            byte[] trailingBuf = new byte[validCancel.Length + 8];
+            validCancel.CopyTo(trailingBuf, 0);
+            service.ProcessPacketAsync(trailingBuf).GetAwaiter().GetResult();
+
+            AssertEqual(0, sentPackets.Count, "Malformed buffers dropped silently without throwing");
+            Assert(!service.HasActiveTransfers, "No transfer state corrupted or created");
+        }
+        finally
+        {
+            CleanupTestContext(service, testDir);
+        }
+    }
+
+    /// <summary>
+    /// Regression SEC-3A-03: Bounded pending offer timeout and active transfer inactivity timeout
+    /// send FRFT_CANCEL(Timeout), clean up temporary files, and release the active slot.
+    /// </summary>
+    public static void TestPendingOfferAndStalledTransferTimeouts()
+    {
+        var (service, sentPackets, testDir) = CreateTestContext();
+        try
+        {
+            service.PendingOfferTimeout = TimeSpan.FromMilliseconds(80);
+            service.TransferInactivityTimeout = TimeSpan.FromMilliseconds(80);
+
+            int failedCount = 0;
+            service.OnTransferFailed += _ => failedCount++;
+
+            // 1. Unanswered pending Offer expires cleanly
+            ulong offerId = 3301;
+            service.ProcessPacketAsync(FileTransferProtocol.SerializeOffer(
+                offerId, 1024, FileTransferProtocol.TransferDirection.ClientToHost, new byte[32], "stale_offer.bin")).GetAwaiter().GetResult();
+            Assert(service.HasActiveTransfers, "Offer is pending");
+
+            int expiredOffers = service.EnforceTimeoutsAsync(DateTimeOffset.UtcNow.AddSeconds(1)).GetAwaiter().GetResult();
+            AssertEqual(1, expiredOffers, "1 stale pending offer expired");
+            Assert(!service.HasActiveTransfers, "Pending offer removed after timeout");
+            AssertEqual(1, failedCount, "OnTransferFailed invoked for expired offer");
+            AssertEqual(1, sentPackets.Count, "Cancel packet sent for expired offer");
+            Assert(FileTransferProtocol.TryParseCancel(sentPackets[0].AsSpan(FileTransferProtocol.HeaderSize), out var cancel1), "Parse cancel1");
+            AssertEqual(FileTransferProtocol.CancelReason.Timeout, cancel1.Reason, "CancelReason is Timeout");
+
+            // 2. Approved transfer that stalls mid-stream cleans up temp file and handle
+            sentPackets.Clear();
+            ulong stalledId = 3302;
+            service.AutoAcceptOffers = true;
+            service.ProcessPacketAsync(FileTransferProtocol.SerializeOffer(
+                stalledId, 4096, FileTransferProtocol.TransferDirection.ClientToHost, new byte[32], "stalled.bin")).GetAwaiter().GetResult();
+
+            var state = service.GetTransferState(stalledId)!;
+            string tempPath = state.TempFilePath;
+            Assert(File.Exists(tempPath), "Temp file created after accept");
+
+            sentPackets.Clear();
+            int expiredTransfers = service.EnforceTimeoutsAsync(DateTimeOffset.UtcNow.AddSeconds(1)).GetAwaiter().GetResult();
+            AssertEqual(1, expiredTransfers, "1 stalled transfer expired");
+            Assert(!service.HasActiveTransfers, "Stalled transfer removed");
+            Assert(!File.Exists(tempPath), "Temp file deleted when stalled transfer times out");
+            Assert(FileTransferProtocol.TryParseCancel(sentPackets[0].AsSpan(FileTransferProtocol.HeaderSize), out var cancel2), "Parse cancel2");
+            AssertEqual(FileTransferProtocol.CancelReason.Timeout, cancel2.Reason, "CancelReason is Timeout");
+        }
+        finally
+        {
+            CleanupTestContext(service, testDir);
+        }
+    }
+
+    /// <summary>
+    /// Phase 0 Task 3: CaptureIpcClient FRAU/FRAK authentication, FRFR/FRIN framing, and bad-auth rejection.
+    /// </summary>
+    public static void TestCaptureIpcClientAuthAndFraming()
+    {
+        string tokenDir = Path.Combine(Path.GetTempPath(), $"FRCAP_Token_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tokenDir);
+        string tokenPath = Path.Combine(tokenDir, "ipc_capture_input.token");
+        byte[] expectedToken = new byte[32];
+        RandomNumberGenerator.Fill(expectedToken);
+        File.WriteAllBytes(tokenPath, expectedToken);
+
+        // 1. Valid auth + FRFR send + FRIN receive
+        var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+
+        var client = new CaptureIpcClient(tokenPath, port);
+        var connectedTcs = new TaskCompletionSource<bool>();
+        var inputReceivedTcs = new TaskCompletionSource<byte[]>();
+
+        client.OnConnected += () => connectedTcs.TrySetResult(true);
+        client.OnInputPacketReceived += pkt => inputReceivedTcs.TrySetResult(pkt);
+
+        var serverTask = Task.Run(async () =>
+        {
+            using var srv = await listener.AcceptTcpClientAsync();
+            using var stream = srv.GetStream();
+
+            byte[] authBuf = new byte[36];
+            int read = 0;
+            while (read < 36)
+            {
+                int r = await stream.ReadAsync(authBuf.AsMemory(read, 36 - read));
+                if (r == 0) break;
+                read += r;
+            }
+            AssertEqual(36, read, "Server read 36-byte FRAU handshake on port 49152");
+            AssertEqual("FRAU", Encoding.ASCII.GetString(authBuf, 0, 4), "Magic is FRAU");
+            Assert(CryptographicOperations.FixedTimeEquals(expectedToken, authBuf.AsSpan(4, 32)), "Capture IPC token matches");
+
+            await stream.WriteAsync(Encoding.ASCII.GetBytes("FRAK"));
+            await stream.FlushAsync();
+
+            // Send FRIN MouseButton click packet (25 + 2 = 27 bytes)
+            byte[] frin = new byte[27];
+            Encoding.ASCII.GetBytes("FRIN").CopyTo(frin, 0);
+            frin[4] = 1; // seq = 1
+            frin[20] = 3; // MouseButton
+            frin[21] = 2; // payloadLen = 2
+            frin[25] = 1; // Left
+            frin[26] = 3; // Click
+            await stream.WriteAsync(frin);
+            await stream.FlushAsync();
+
+            // Read 33-byte FRFR packet from CaptureIpcClient
+            byte[] frfrBuf = new byte[33];
+            int frfrRead = 0;
+            while (frfrRead < 33)
+            {
+                int r = await stream.ReadAsync(frfrBuf.AsMemory(frfrRead, 33 - frfrRead));
+                if (r == 0) break;
+                frfrRead += r;
+            }
+            AssertEqual(33, frfrRead, "Server received 33-byte FRFR packet");
+            AssertEqual("FRFR", Encoding.ASCII.GetString(frfrBuf, 0, 4), "FRFR magic preserved");
+        });
+
+        try
+        {
+            client.StartAutoConnect();
+            Assert(connectedTcs.Task.Wait(5000), "CaptureIpcClient authenticated within 5s");
+            Assert(inputReceivedTcs.Task.Wait(5000), "CaptureIpcClient received FRIN packet");
+            Assert(InputProtocol.TryParseHeader(inputReceivedTcs.Task.Result, out var hdr), "FRIN header valid");
+            AssertEqual(InputProtocol.EventType.MouseButton, hdr.Type, "FRIN type matches");
+
+            byte[] frame = new byte[33];
+            Encoding.ASCII.GetBytes("FRFR").CopyTo(frame, 0);
+            frame[28] = 4; // payload length 4 big-endian
+            Assert(client.SendFrame(frame), "CaptureIpcClient.SendFrame succeeded after auth");
+
+            serverTask.Wait(5000);
+        }
+        finally
+        {
+            client.Dispose();
+            listener.Stop();
+        }
+
+        // 2. Reject invalid auth ACK without marking connected
+        var badListener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        badListener.Start();
+        int badPort = ((System.Net.IPEndPoint)badListener.LocalEndpoint).Port;
+        var badClient = new CaptureIpcClient(tokenPath, badPort);
+        bool badConnected = false;
+        badClient.OnConnected += () => badConnected = true;
+
+        var badServerTask = Task.Run(async () =>
+        {
+            using var srv = await badListener.AcceptTcpClientAsync();
+            using var stream = srv.GetStream();
+            byte[] authBuf = new byte[36];
+            _ = await stream.ReadAsync(authBuf);
+            await stream.WriteAsync(Encoding.ASCII.GetBytes("NOPE"));
+            await stream.FlushAsync();
+        });
+
+        try
+        {
+            badClient.StartAutoConnect();
+            badServerTask.Wait(3000);
+            Task.Delay(400).Wait();
+            Assert(!badConnected, "CaptureIpcClient must NOT connect on invalid FRAK ACK");
+            Assert(!badClient.IsConnected, "CaptureIpcClient.IsConnected must remain false");
+            Assert(!badClient.SendFrame(new byte[33]), "SendFrame must fail while unauthenticated");
+        }
+        finally
+        {
+            badClient.Dispose();
+            badListener.Stop();
+            try { Directory.Delete(tokenDir, recursive: true); } catch { }
+        }
+
+        // 3. Missing token file must prevent connection and SendFrame
+        string missingTokenPath = Path.Combine(tokenDir, "does_not_exist.token");
+        var missingListener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        missingListener.Start();
+        int missingPort = ((System.Net.IPEndPoint)missingListener.LocalEndpoint).Port;
+        var missingClient = new CaptureIpcClient(missingTokenPath, missingPort);
+        bool missingConnected = false;
+        missingClient.OnConnected += () => missingConnected = true;
+
+        try
+        {
+            missingClient.StartAutoConnect();
+            Task.Delay(400).Wait();
+            Assert(!missingConnected, "CaptureIpcClient must NOT connect when token file is missing");
+            Assert(!missingClient.IsConnected, "CaptureIpcClient.IsConnected must remain false when token missing");
+            Assert(!missingClient.SendFrame(new byte[33]), "SendFrame must fail when token missing");
+        }
+        finally
+        {
+            missingClient.Dispose();
+            missingListener.Stop();
         }
     }
 }
