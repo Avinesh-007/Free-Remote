@@ -140,28 +140,34 @@ mod win_impl {
         s.encode_wide().chain(std::iter::once(0)).collect()
     }
 
-    fn get_current_user_sid_string() -> Result<(String, Vec<u8>), String> {
-        const TOKEN_QUERY: u32 = 0x0008;
-        const TOKEN_USER: u32 = 1;
+    struct TokenSidBuffers {
+        sid_string: String,
+        user_buf: Vec<u8>,
+        owner_buf: Vec<u8>,
+    }
 
+    impl TokenSidBuffers {
+        fn user_sid_ptr(&self) -> *mut c_void {
+            unsafe { *(self.user_buf.as_ptr() as *const *mut c_void) }
+        }
+        fn owner_sid_ptr(&self) -> *mut c_void {
+            unsafe { *(self.owner_buf.as_ptr() as *const *mut c_void) }
+        }
+    }
+
+    fn query_token_info(token_handle: *mut c_void, info_class: u32) -> Result<Vec<u8>, String> {
         unsafe {
-            let mut token_handle: *mut c_void = std::ptr::null_mut();
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_handle) == 0 {
-                return Err(format!("OpenProcessToken failed: {}", GetLastError()));
-            }
-
             let mut return_len: u32 = 0;
             let _ = GetTokenInformation(
                 token_handle,
-                TOKEN_USER,
+                info_class,
                 std::ptr::null_mut(),
                 0,
                 &mut return_len,
             );
             if return_len == 0 {
-                CloseHandle(token_handle);
                 return Err(format!(
-                    "GetTokenInformation size query failed: {}",
+                    "GetTokenInformation({info_class}) size query failed: {}",
                     GetLastError()
                 ));
             }
@@ -169,24 +175,48 @@ mod win_impl {
             let mut buffer = vec![0u8; return_len as usize];
             if GetTokenInformation(
                 token_handle,
-                TOKEN_USER,
+                info_class,
                 buffer.as_mut_ptr() as *mut c_void,
                 return_len,
                 &mut return_len,
             ) == 0
             {
-                CloseHandle(token_handle);
-                return Err(format!("GetTokenInformation failed: {}", GetLastError()));
+                return Err(format!(
+                    "GetTokenInformation({info_class}) failed: {}",
+                    GetLastError()
+                ));
             }
-            CloseHandle(token_handle);
 
             let sid_ptr = *(buffer.as_ptr() as *const *mut c_void);
             if sid_ptr.is_null() {
-                return Err("TokenUser Sid pointer is null".to_string());
+                return Err(format!("Token info({info_class}) SID pointer is null"));
             }
 
+            Ok(buffer)
+        }
+    }
+
+    fn get_current_user_and_owner_sids() -> Result<TokenSidBuffers, String> {
+        const TOKEN_QUERY: u32 = 0x0008;
+        const TOKEN_USER: u32 = 1;
+        const TOKEN_OWNER: u32 = 4;
+
+        unsafe {
+            let mut token_handle: *mut c_void = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_handle) == 0 {
+                return Err(format!("OpenProcessToken failed: {}", GetLastError()));
+            }
+
+            let user_res = query_token_info(token_handle, TOKEN_USER);
+            let owner_res = query_token_info(token_handle, TOKEN_OWNER);
+            CloseHandle(token_handle);
+
+            let user_buf = user_res?;
+            let owner_buf = owner_res?;
+            let user_sid_ptr = *(user_buf.as_ptr() as *const *mut c_void);
+
             let mut string_sid_ptr: *mut u16 = std::ptr::null_mut();
-            if ConvertSidToStringSidW(sid_ptr, &mut string_sid_ptr) == 0 {
+            if ConvertSidToStringSidW(user_sid_ptr, &mut string_sid_ptr) == 0 {
                 return Err(format!("ConvertSidToStringSidW failed: {}", GetLastError()));
             }
 
@@ -198,13 +228,17 @@ mod win_impl {
             let sid_string = String::from_utf16_lossy(slice);
             LocalFree(string_sid_ptr as *mut c_void);
 
-            Ok((sid_string, buffer))
+            Ok(TokenSidBuffers {
+                sid_string,
+                user_buf,
+                owner_buf,
+            })
         }
     }
 
     pub fn verify_safe_existing_file(
         path: &Path,
-        expected_user_sid: *mut c_void,
+        token_sids: &TokenSidBuffers,
     ) -> Result<bool, String> {
         let meta = match std::fs::symlink_metadata(path) {
             Ok(m) => m,
@@ -264,12 +298,13 @@ mod win_impl {
                 ));
             }
 
-            let is_owner = EqualSid(owner_sid, expected_user_sid);
+            let is_user_owner = EqualSid(owner_sid, token_sids.user_sid_ptr()) != 0;
+            let is_token_default_owner = EqualSid(owner_sid, token_sids.owner_sid_ptr()) != 0;
             LocalFree(sec_desc);
 
-            if is_owner == 0 {
+            if !is_user_owner && !is_token_default_owner {
                 return Err(format!(
-                    "Existing file {} is not owned by current user",
+                    "Existing file {} is not owned by current user or process token owner",
                     path.display()
                 ));
             }
@@ -278,7 +313,7 @@ mod win_impl {
         Ok(true)
     }
 
-    fn ensure_protected_parent_dir(path: &Path) -> Result<(String, Vec<u8>), String> {
+    fn ensure_protected_parent_dir(path: &Path) -> Result<TokenSidBuffers, String> {
         let parent = path
             .parent()
             .ok_or_else(|| format!("Path {} has no parent directory", path.display()))?;
@@ -308,11 +343,11 @@ mod win_impl {
             ));
         }
 
-        let (sid_string, token_user_buf) = get_current_user_sid_string()?;
+        let token_sids = get_current_user_and_owner_sids()?;
 
         let dir_sddl = to_wide_null(std::ffi::OsStr::new(&format!(
             "D:P(A;OICI;GA;;;{})",
-            sid_string
+            token_sids.sid_string
         )));
         unsafe {
             let mut dir_sd: *mut c_void = std::ptr::null_mut();
@@ -365,22 +400,21 @@ mod win_impl {
             LocalFree(dir_sd);
         }
 
-        Ok((sid_string, token_user_buf))
+        Ok(token_sids)
     }
 
     /// Writes `data` to `path` under a current-user-only protected DACL without following reparse points.
     pub fn write_private_file(path: &Path, data: &[u8]) -> Result<(), String> {
-        let (sid_string, token_user_buf) = ensure_protected_parent_dir(path)?;
-        let user_sid_ptr = unsafe { *(token_user_buf.as_ptr() as *const *mut c_void) };
+        let token_sids = ensure_protected_parent_dir(path)?;
 
-        if verify_safe_existing_file(path, user_sid_ptr)? {
+        if verify_safe_existing_file(path, &token_sids)? {
             std::fs::remove_file(path)
                 .map_err(|e| format!("Failed to replace existing file {}: {e}", path.display()))?;
         }
 
         let file_sddl = to_wide_null(std::ffi::OsStr::new(&format!(
-            "D:P(A;;GA;;;{})",
-            sid_string
+            "O:{}D:P(A;;GA;;;{})",
+            token_sids.sid_string, token_sids.sid_string
         )));
         unsafe {
             let mut file_sd: *mut c_void = std::ptr::null_mut();
@@ -474,10 +508,9 @@ mod win_impl {
             }
         }
 
-        let (_sid_string, token_user_buf) = get_current_user_sid_string()?;
-        let user_sid_ptr = unsafe { *(token_user_buf.as_ptr() as *const *mut c_void) };
+        let token_sids = get_current_user_and_owner_sids()?;
 
-        if !verify_safe_existing_file(path, user_sid_ptr)? {
+        if !verify_safe_existing_file(path, &token_sids)? {
             return Ok(None);
         }
 

@@ -7,8 +7,8 @@ on:
   workflow_dispatch:
 
 jobs:
-  rust-and-windows:
-    name: Rust & Windows (.NET 10)
+  rust:
+    name: Rust Build & Tests
     runs-on: windows-latest
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}\target-ci
@@ -29,6 +29,13 @@ jobs:
 
       - name: Run Rust unit & E2E tests
         run: cargo test --manifest-path core/experiments/iroh-poc/Cargo.toml -- --nocapture
+
+  windows-dotnet:
+    name: Windows App & 41 C# Tests (.NET 10)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Setup .NET 10 SDK
         uses: actions/setup-dotnet@v4
