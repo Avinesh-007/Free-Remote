@@ -1371,7 +1371,7 @@ async fn run_host(single_session: bool, strict_pairing: bool) -> Result<()> {
         generate_secure_token()
             .map_err(|e| anyhow!("Failed to generate DeskPilot IPC token: {e}"))?,
     );
-    let deskpilot_token_path = get_ipc_token_path_for(stream6::DPCR_TOKEN_FILE);
+    let deskpilot_token_path = win_security::get_app_data_dir().join(stream6::DPCR_TOKEN_FILE);
     create_secure_token_file(&deskpilot_token_path, &deskpilot_token)
         .map_err(|e| anyhow!("Failed to securely create DeskPilot token file: {e}"))?;
     println!(

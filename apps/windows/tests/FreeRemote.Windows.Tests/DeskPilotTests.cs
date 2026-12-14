@@ -225,13 +225,14 @@ public static class DeskPilotTests
                         throw new Exception($"First write failed: {w1Json}");
 
                     long beforeExecs = service.CommandsExecuted;
+                    long beforeDups = service.DuplicatesPrevented;
                     var write2 = await service.ProcessIncomingAsync(MakeReqHeader(3), JsonSerializer.Serialize(new
                     {
                         sid = "sess-1", tid = "task-dedup", cid = "cmd-write-1", op = "fs.write_text", risk = "MEDIUM",
                         args = new { path = outFile, content = "hello", overwrite = false }
                     }));
-                    if (service.CommandsExecuted != beforeExecs || service.DuplicatesPrevented != 1)
-                        throw new Exception("Duplicate command re-executed instead of returning cached journal receipt");
+                    if (service.CommandsExecuted != beforeExecs || service.DuplicatesPrevented != beforeDups + 1)
+                        throw new Exception($"Duplicate command re-executed instead of returning cached journal receipt (execs {service.CommandsExecuted} vs {beforeExecs}, dups {service.DuplicatesPrevented} vs {beforeDups + 1})");
                 }
             }
             finally
