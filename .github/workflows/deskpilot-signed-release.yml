@@ -1,0 +1,313 @@
+name: DeskPilot Signed Release & Signing Compatibility
+
+on:
+  push:
+    branches:
+      - "deskpilot/**"
+    paths:
+      - ".github/workflows/deskpilot-signed-release.yml"
+      - "scripts/release/**"
+      - "apps/windows/**"
+      - "core/experiments/iroh-poc/**"
+  tags:
+    - "v*"
+  workflow_dispatch:
+    inputs:
+      signing_mode:
+        description: "Production signing provider (azure_trusted_signing or ca_pfx)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - azure_trusted_signing
+          - ca_pfx
+
+permissions:
+  contents: read
+
+jobs:
+  verify-signing-compatibility:
+    name: Verify Authenticode Signing Compatibility (CI Test Cert — NOT SAC Trusted)
+    runs-on: windows-latest
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target-ci
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Build Rust Release host binary
+        run: cargo build --release --manifest-path core/experiments/iroh-poc/Cargo.toml
+
+      - name: Build Windows WPF host and tests (Release)
+        run: |
+          dotnet build apps/windows/src/FreeRemote.Windows/FreeRemote.Windows.csproj -c Release
+          dotnet build apps/windows/tests/FreeRemote.Windows.Tests/FreeRemote.Windows.Tests.csproj -c Release
+
+      - name: Stage DeskPilot release bundle
+        shell: powershell
+        run: |
+          & .\scripts\release\Package-DeskPilotRelease.ps1 `
+            -RustExePath "$env:CARGO_TARGET_DIR\release\iroh-poc.exe"
+
+      - name: Sign staged bundle with ephemeral RSA-2048 cert (CI PE/DLL compatibility check only)
+        shell: powershell
+        run: |
+          Write-Host "NOTE: EphemeralCiTestOnly verifies PE/apphost/DLL signing compatibility ONLY. It is NOT trusted by Windows Smart App Control."
+          & .\scripts\release\Sign-DeskPilotRelease.ps1 `
+            -BundleDir "dist\deskpilot-release" `
+            -Mode EphemeralCiTestOnly `
+            -SkipTimestampInTest
+
+      - name: Verify zero unsigned or tampered binaries in bundle and Microsoft signatures preserved
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $targets = Get-ChildItem -Path "dist\deskpilot-release" -Recurse -File | Where-Object { $_.Extension -in ".exe", ".dll", ".ps1" }
+          if ($targets.Count -eq 0) { throw "No executable/script targets found in dist\deskpilot-release." }
+
+          $notSigned = @()
+          $hashMismatch = @()
+          $msSigned = @()
+
+          foreach ($t in $targets) {
+            $sig = Get-AuthenticodeSignature $t.FullName
+            $subj = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { "None" }
+            Write-Host ("{0,-42} Status={1,-14} Signer={2}" -f $t.Name, $sig.Status, $subj)
+            if ($sig.Status -eq "NotSigned") { $notSigned += $t.Name }
+            if ($sig.Status -eq "HashMismatch") { $hashMismatch += $t.Name }
+            if ($sig.Status -eq "Valid" -and $subj -match "CN=Microsoft Corporation") { $msSigned += $t.Name }
+          }
+
+          if ($notSigned.Count -gt 0) { throw "Unsigned targets remained: $($notSigned -join ', ')" }
+          if ($hashMismatch.Count -gt 0) { throw "HashMismatch targets detected: $($hashMismatch -join ', ')" }
+          if ($msSigned.Count -eq 0) { throw "Expected preserved Microsoft-signed dependencies (e.g. Microsoft.Data.Sqlite.dll), found 0." }
+          Write-Host "[OK] Total signed/preserved targets=$($targets.Count), preserved Microsoft deps=$($msSigned.Count)."
+
+      - name: Verify post-signing Rust host binary execution and CLI subcommands
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $rustExe = Resolve-Path "dist\deskpilot-release\windows\iroh-poc.exe"
+          & $rustExe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Signed iroh-poc.exe --help failed with exit code $LASTEXITCODE" }
+          & $rustExe peers list
+          if ($LASTEXITCODE -ne 0) { throw "Signed iroh-poc.exe peers list failed with exit code $LASTEXITCODE" }
+
+          # Smoke-test Rust host startup (DPAPI identity + 3 authenticated loopback IPC servers) post-signing
+          $hostProc = Start-Process -FilePath $rustExe -ArgumentList @("host", "--strict-pairing") -PassThru -NoNewWindow
+          Start-Sleep -Seconds 4
+          if ($hostProc.HasExited) {
+            throw "Signed iroh-poc.exe host exited unexpectedly with code $($hostProc.ExitCode)"
+          }
+          Stop-Process -Id $hostProc.Id -Force
+          Write-Host "[OK] Signed iroh-poc.exe started host mode, bound loopback IPC, and stayed alive post-signing."
+
+      - name: Sign Release test output and run all Windows C# tests against signed binaries & e_sqlite3.dll
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $testOut = Resolve-Path "apps\windows\tests\FreeRemote.Windows.Tests\bin\Release\net10.0-windows10.0.19041.0"
+          & .\scripts\release\Sign-DeskPilotRelease.ps1 `
+            -BundleDir $testOut.Path `
+            -Mode EphemeralCiTestOnly `
+            -SkipTimestampInTest
+          dotnet test apps/windows/tests/FreeRemote.Windows.Tests/FreeRemote.Windows.Tests.csproj -c Release --no-build --logger "console;verbosity=detailed"
+
+      - name: Smoke-test signed WPF FreeRemote.Windows.exe startup & assembly loading
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $wpfExe = Resolve-Path "dist\deskpilot-release\windows\FreeRemote.Windows\FreeRemote.Windows.exe"
+          $wpfProc = Start-Process -FilePath $wpfExe -PassThru
+          Start-Sleep -Seconds 5
+          if ($wpfProc.HasExited) {
+            throw "Signed FreeRemote.Windows.exe exited unexpectedly with code $($wpfProc.ExitCode)"
+          }
+          Stop-Process -Id $wpfProc.Id -Force
+          Write-Host "[OK] Signed FreeRemote.Windows.exe launched WPF & native SQLite dependencies without PE/apphost failure."
+
+      - name: Run Rust test suite
+        run: cargo test --manifest-path core/experiments/iroh-poc/Cargo.toml
+
+      - name: Upload signing compatibility manifest & inventory (CI test metadata only)
+        uses: actions/upload-artifact@v4
+        with:
+          name: deskpilot-signing-compat-manifest
+          path: dist/deskpilot-release/manifest.sha256
+
+  publish-production-signed-release:
+    name: Build & Sign Production Release Bundle (Azure Trusted Signing or CA PFX)
+    runs-on: windows-latest
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target-ci
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Build Rust & Windows Release artifacts
+        run: |
+          cargo build --release --manifest-path core/experiments/iroh-poc/Cargo.toml
+          dotnet build apps/windows/src/FreeRemote.Windows/FreeRemote.Windows.csproj -c Release
+
+      - name: Stage DeskPilot release bundle
+        shell: powershell
+        run: |
+          & .\scripts\release\Package-DeskPilotRelease.ps1 `
+            -RustExePath "$env:CARGO_TARGET_DIR\release\iroh-poc.exe"
+
+      - name: Detect configured signing credentials
+        id: creds
+        shell: powershell
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          TRUSTED_SIGNING_ENDPOINT: ${{ secrets.TRUSTED_SIGNING_ENDPOINT }}
+          TRUSTED_SIGNING_ACCOUNT: ${{ secrets.TRUSTED_SIGNING_ACCOUNT }}
+          TRUSTED_SIGNING_PROFILE: ${{ secrets.TRUSTED_SIGNING_PROFILE }}
+          WINDOWS_SIGNING_PFX_BASE64: ${{ secrets.WINDOWS_SIGNING_PFX_BASE64 }}
+          WINDOWS_SIGNING_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PFX_PASSWORD }}
+        run: |
+          $hasAzure = (-not [string]::IsNullOrWhiteSpace($env:AZURE_CLIENT_ID)) -and
+                      (-not [string]::IsNullOrWhiteSpace($env:AZURE_CLIENT_SECRET)) -and
+                      (-not [string]::IsNullOrWhiteSpace($env:AZURE_TENANT_ID)) -and
+                      (-not [string]::IsNullOrWhiteSpace($env:TRUSTED_SIGNING_ENDPOINT)) -and
+                      (-not [string]::IsNullOrWhiteSpace($env:TRUSTED_SIGNING_ACCOUNT)) -and
+                      (-not [string]::IsNullOrWhiteSpace($env:TRUSTED_SIGNING_PROFILE))
+          $hasPfx = (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_PFX_BASE64)) -and
+                    (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_PFX_PASSWORD))
+
+          $reqMode = "${{ github.event.inputs.signing_mode }}"
+          if ([string]::IsNullOrWhiteSpace($reqMode)) { $reqMode = "auto" }
+
+          if (($reqMode -eq "azure_trusted_signing" -or $reqMode -eq "auto") -and $hasAzure) {
+            "provider=azure" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+          elseif (($reqMode -eq "ca_pfx" -or $reqMode -eq "auto") -and $hasPfx) {
+            "provider=pfx" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+          else {
+            Write-Error @"
+Production Smart App Control signing credentials are not configured.
+Configure ONE of the following secret sets in GitHub Repository -> Settings -> Secrets and variables -> Actions:
+  Option A (Recommended - Microsoft Azure Trusted Signing, PublicTrust RSA):
+    AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET,
+    TRUSTED_SIGNING_ENDPOINT, TRUSTED_SIGNING_ACCOUNT, TRUSTED_SIGNING_PROFILE
+  Option B (Public CA RSA Code-Signing PFX):
+    WINDOWS_SIGNING_PFX_BASE64, WINDOWS_SIGNING_PFX_PASSWORD
+Self-signed certificates are rejected by Windows Smart App Control and will NOT be used for release publishing.
+"@
+          }
+
+      - name: Azure Login (OIDC or Service Principal)
+        if: steps.creds.outputs.provider == 'azure'
+        uses: azure/login@v2
+        with:
+          creds: ${{ format('{{"clientId":"{0}","clientSecret":"{1}","tenantId":"{2}"}}', secrets.AZURE_CLIENT_ID, secrets.AZURE_CLIENT_SECRET, secrets.AZURE_TENANT_ID) }}
+
+      - name: Collect unsigned binaries for Azure Trusted Signing (preserve Microsoft signatures)
+        if: steps.creds.outputs.provider == 'azure'
+        id: unsigned_list
+        shell: powershell
+        run: |
+          $bundle = (Resolve-Path "dist\deskpilot-release\windows").Path
+          $files = Get-ChildItem -Path $bundle -Recurse -File |
+            Where-Object { $_.Extension -in ".dll", ".exe", ".ps1" } |
+            Sort-Object @{ Expression = { switch ($_.Extension) { ".dll" { 1 } ".exe" { 2 } default { 3 } } } }, FullName |
+            Where-Object { (Get-AuthenticodeSignature $_.FullName).Status -ne [System.Management.Automation.SignatureStatus]::Valid } |
+            ForEach-Object { $_.FullName }
+          "files=$($files -join ',')" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Sign bundle with Microsoft Azure Trusted Signing
+        if: steps.creds.outputs.provider == 'azure'
+        uses: azure/trusted-signing-action@v0
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          endpoint: ${{ secrets.TRUSTED_SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ secrets.TRUSTED_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.TRUSTED_SIGNING_PROFILE }}
+          files: ${{ steps.unsigned_list.outputs.files }}
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Sign bundle with Public CA PFX (RSA-SHA256 + RFC 3161)
+        if: steps.creds.outputs.provider == 'pfx'
+        shell: powershell
+        env:
+          WINDOWS_SIGNING_PFX_BASE64: ${{ secrets.WINDOWS_SIGNING_PFX_BASE64 }}
+          WINDOWS_SIGNING_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PFX_PASSWORD }}
+        run: |
+          $pfxPath = Join-Path $env:RUNNER_TEMP "deskpilot_release_signing.pfx"
+          try {
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_SIGNING_PFX_BASE64))
+            & .\scripts\release\Sign-DeskPilotRelease.ps1 `
+              -BundleDir "dist\deskpilot-release" `
+              -Mode Pfx `
+              -PfxPath $pfxPath `
+              -PfxPassword $env:WINDOWS_SIGNING_PFX_PASSWORD
+          }
+          finally {
+            if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath -ErrorAction SilentlyContinue }
+          }
+
+      - name: Verify Public Authenticode Trust (signtool verify /pa) & refresh manifest
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" |
+            Where-Object { $_.FullName -match "\\x64\\signtool\.exe$" } | Select-Object -First 1 -ExpandProperty FullName
+          $targets = Get-ChildItem -Path "dist\deskpilot-release\windows" -Recurse -File | Where-Object { $_.Extension -in ".exe", ".dll", ".ps1" }
+          foreach ($t in $targets) {
+            if ($t.Extension -in ".exe", ".dll") {
+              & $signtool verify /pa $t.FullName
+              if ($LASTEXITCODE -ne 0) { throw "Public Authenticode check failed for $($t.FullName)" }
+            }
+            else {
+              $s = Get-AuthenticodeSignature $t.FullName
+              if ($s.Status -ne "Valid") { throw "Script signature check failed for $($t.FullName): $($s.Status)" }
+            }
+          }
+          # Refresh manifest.sha256 cleanly
+          $bundleRoot = (Resolve-Path "dist\deskpilot-release").Path
+          $lines = New-Object System.Collections.Generic.List[string]
+          $lines.Add("# DeskPilot Signed Release Bundle Manifest (Production Verified)")
+          $lines.Add("# Provider: ${{ steps.creds.outputs.provider }} | Timestamp UTC: $([DateTime]::UtcNow.ToString('O'))")
+          $lines.Add("")
+          Get-ChildItem -Path $bundleRoot -Recurse -File | Sort-Object FullName | ForEach-Object {
+            if ($_.Name -eq "manifest.sha256") { return }
+            $rel = $_.FullName.Substring($bundleRoot.Length).TrimStart('\', '/')
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sigInfo = ""
+            if ($_.Extension -in ".exe", ".dll", ".ps1") {
+              $s = Get-AuthenticodeSignature $_.FullName
+              $sub = if ($s.SignerCertificate) { $s.SignerCertificate.Subject } else { "None" }
+              $sigInfo = " | Sig=$($s.Status) | Signer=$sub"
+            }
+            $lines.Add("$hash  $rel$sigInfo")
+          }
+          [IO.File]::WriteAllLines((Join-Path $bundleRoot "manifest.sha256"), $lines, [System.Text.UTF8Encoding]::new($false))
+
+      - name: Upload Production Signed Release Bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: deskpilot-production-signed-release
+          path: dist/deskpilot-release

@@ -71,3 +71,39 @@
 ### Scenario 5: Multi-Endpoint Demonstration Scope (Honest Note)
 - With **two physical Windows computers** running `iroh-poc` + `FreeRemote.Windows`, register both in **Computers**. `MultiEndpointManager` schedules independent `fs.search` commands concurrently across both over separate Stream 6 sessions and consolidates results on Android.
 - With **one Windows machine**, DeskPilot automatically targets the single connected computer, while multi-endpoint concurrent DAG execution is additionally verified in `DeskPilotOrchestratorTest` (`testMultiComputerParallelDocumentCompareExportAndVerify`).
+
+---
+
+## 3. Windows Smart App Control (SAC) Compatible Deployment & Code Signing
+
+When running Windows 11 with **Smart App Control** enabled (`VerifiedAndReputablePolicyState = 1`), Windows blocks unsigned binaries (`iroh-poc.exe`, `FreeRemote.Windows.exe`) as well as unsigned third-party native/managed DLLs (`e_sqlite3.dll`, `SQLitePCLRaw.*.dll`). **Never disable Smart App Control, create exclusions, or trust self-signed certificates**—self-signed certificates are rejected by Smart App Control even when imported into local Windows certificate stores.
+
+### Supported Production Signing Paths
+1. **Option A — Microsoft Azure Trusted Signing (Recommended):**
+   - Provisions short-lived **PublicTrust** RSA code-signing certificates chaining to Microsoft's Trusted Root Program with Microsoft RFC 3161 timestamps.
+   - Configure repository secrets in GitHub: `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `TRUSTED_SIGNING_ENDPOINT`, `TRUSTED_SIGNING_ACCOUNT`, `TRUSTED_SIGNING_PROFILE`.
+2. **Option B — Public CA Authenticode Certificate (RSA-2048/4096 + SHA-256 + RFC 3161):**
+   - Configure GitHub Secrets `WINDOWS_SIGNING_PFX_BASE64` and `WINDOWS_SIGNING_PFX_PASSWORD` (or sign locally with `scripts/release/Sign-DeskPilotRelease.ps1 -Mode Pfx`).
+
+### Building, Signing, and Launching a Release Bundle
+1. Stage the release bundle locally or via `.github/workflows/deskpilot-signed-release.yml` (`workflow_dispatch`):
+   ```powershell
+   dotnet build apps/windows/src/FreeRemote.Windows/FreeRemote.Windows.csproj -c Release
+   .\scripts\release\Package-DeskPilotRelease.ps1 -RustExePath "<path-to-iroh-poc.exe>"
+   ```
+2. Sign all unsigned binaries and bundled SQLite DLLs while preserving existing Microsoft signatures:
+   ```powershell
+   .\scripts\release\Sign-DeskPilotRelease.ps1 `
+     -BundleDir "dist\deskpilot-release" `
+     -Mode Pfx `
+     -PfxPath "<path-to-ca-cert.pfx>" `
+     -PfxPassword "<password>"
+   ```
+3. Verify `dist\deskpilot-release\manifest.sha256` shows valid signatures for every `.exe`, `.dll`, and `.ps1`, then launch the execution-only Windows host directly (or via `Start-DeskPilotHost.ps1` where PowerShell script execution is permitted):
+   ```powershell
+   # Terminal 1 (Rust QUIC host)
+   .\dist\deskpilot-release\windows\iroh-poc.exe host
+
+   # Terminal 2 (Windows WPF execution endpoint)
+   .\dist\deskpilot-release\windows\FreeRemote.Windows\FreeRemote.Windows.exe
+   ```

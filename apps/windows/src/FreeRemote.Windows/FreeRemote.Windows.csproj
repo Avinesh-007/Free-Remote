@@ -15,4 +15,11 @@
     <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.1" />
   </ItemGroup>
 
+  <PropertyGroup>
+    <Product>DeskPilot Execution Endpoint</Product>
+    <Description>DeskPilot execution-only Windows host (no local AI)</Description>
+    <Company>DeskPilot</Company>
+    <Version>0.9.0</Version>
+  </PropertyGroup>
+
 </Project>

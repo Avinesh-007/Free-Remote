@@ -22,3 +22,9 @@ DeskPilot inherits `iroh`'s QUIC transport with NAT traversal (direct UDP hole-p
 
 - **External LLM API Keys:** Encrypted at rest using `AndroidKeyStore` (`AES/GCM/NoPadding`, 256-bit key alias `deskpilot_llm_secret_key_v1`) in `AndroidKeystoreSecretStore.kt`. Zero hardcoded API keys exist in source code or build files.
 - **Privacy Logging Hygiene:** Passwords, raw API keys, session IPC tokens, private Ed25519 bytes, keystroke payloads, and full document bodies are excluded from diagnostic logs.
+
+## 5. Windows Smart App Control & Authenticode Integrity
+
+- **Why Unsigned CI Artifacts Fail Under Enforced SAC:** Unsigned GitHub Actions build artifacts carry no Authenticode signature (`Status = NotSigned`) and have no Microsoft Intelligent Security Graph reputation, causing Windows Smart App Control (`VerifiedAndReputablePolicyState = 1`) to block execution (`os error 4551`).
+- **Complete Dependency Signing Requirement:** Inspecting the Release build tree shows `Microsoft.Data.Sqlite.dll`, `Microsoft.Windows.SDK.NET.dll`, and `WinRT.Runtime.dll` are Microsoft-signed (`CN=Microsoft Corporation`), whereas `iroh-poc.exe`, `FreeRemote.Windows.exe`, `FreeRemote.Windows.dll`, `e_sqlite3.dll` (all bundled architectures), `SQLitePCLRaw.*.dll`, and `.ps1` scripts are unsigned (`NotSigned`). All unsigned binaries and scripts must receive RSA-SHA256 Authenticode signatures with RFC 3161 timestamps from a Microsoft-trusted root (Azure Trusted Signing PublicTrust or a Public CA in the Microsoft Trusted Root Program). Self-signed certificates remain untrusted under Smart App Control.
+- **Release Integrity Verification:** `scripts/release/Sign-DeskPilotRelease.ps1` preserves Microsoft vendor signatures untouched, signs inner unsigned `.dll`s before `.exe` apphosts, enforces `signtool verify /pa` for production builds, and writes `manifest.sha256` with SHA-256 checksums and per-binary Authenticode signers.
