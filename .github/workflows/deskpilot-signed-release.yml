@@ -205,16 +205,17 @@ jobs:
             "provider=pfx" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           }
           else {
-            Write-Error @"
-Production Smart App Control signing credentials are not configured.
-Configure ONE of the following secret sets in GitHub Repository -> Settings -> Secrets and variables -> Actions:
-  Option A (Recommended - Microsoft Azure Trusted Signing, PublicTrust RSA):
-    AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET,
-    TRUSTED_SIGNING_ENDPOINT, TRUSTED_SIGNING_ACCOUNT, TRUSTED_SIGNING_PROFILE
-  Option B (Public CA RSA Code-Signing PFX):
-    WINDOWS_SIGNING_PFX_BASE64, WINDOWS_SIGNING_PFX_PASSWORD
-Self-signed certificates are rejected by Windows Smart App Control and will NOT be used for release publishing.
-"@
+            $msg = @(
+              "Production Smart App Control signing credentials are not configured.",
+              "Configure ONE of the following secret sets in GitHub Repository -> Settings -> Secrets and variables -> Actions:",
+              "  Option A (Recommended - Microsoft Azure Trusted Signing, PublicTrust RSA):",
+              "    AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET,",
+              "    TRUSTED_SIGNING_ENDPOINT, TRUSTED_SIGNING_ACCOUNT, TRUSTED_SIGNING_PROFILE",
+              "  Option B (Public CA RSA Code-Signing PFX):",
+              "    WINDOWS_SIGNING_PFX_BASE64, WINDOWS_SIGNING_PFX_PASSWORD",
+              "Self-signed certificates are rejected by Windows Smart App Control and will NOT be used for release publishing."
+            ) -join "`n"
+            Write-Error $msg
           }
 
       - name: Azure Login (OIDC or Service Principal)
